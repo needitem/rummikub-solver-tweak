@@ -2731,30 +2731,87 @@ static void rkRigMyHand(void) {
     RKLOG(@"[rig] rewrote %d/14 rack cards to perfect hand", wrote);
 
     // Rebuild tile visuals so the screen shows the rigged values.
-    if (gView && f_class_from_name && f_class_get_method_from_name && f_runtime_invoke) {
-        static void *sPrep = NULL; static int sPrepN = -1; static BOOL sPrepTried = NO;
-        if (!sPrepTried) {
-            void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
-            if (vcls) {
-                for (int p = 0; p <= 2 && !sPrep; p++) {
-                    sPrep = f_class_get_method_from_name(vcls, "PrepareTileObjects", p);
-                    if (sPrep) sPrepN = p;
+    // Strategy: enumerate methods at runtime (no param-count guessing), then:
+    //   1. Try TileContainer.UpdateCardData per rigged tile (safest)
+    //   2. Try PrepareTileObjects on the view (batch refresh)
+    static void *sUpdateCard = NULL; static int sUpdateCardN = -1;
+    static void *sPrep = NULL; static int sPrepN = -1;
+    static BOOL sVisualResolved = NO;
+    if (!sVisualResolved && f_class_get_methods && f_method_get_name &&
+        f_method_get_param_count && f_runtime_invoke) {
+        void *tcCls = f_class_from_name(gAsmImg, "", "TileContainer");
+        if (tcCls) {
+            void *iter = NULL; const void *m;
+            while ((m = f_class_get_methods(tcCls, &iter))) {
+                const char *mn = f_method_get_name(m);
+                if (mn && strcmp(mn, "UpdateCardData") == 0) {
+                    sUpdateCard = (void *)m;
+                    sUpdateCardN = (int)f_method_get_param_count(m);
                 }
             }
-            sPrepTried = YES;
-            RKLOG(@"[rig] PrepareTileObjects params=%d %s", sPrepN, sPrep ? "found" : "not found");
         }
-        if (sPrep) {
-            void *exc = NULL;
-            if (sPrepN == 0) {
-                f_runtime_invoke(sPrep, gView, NULL, &exc);
-            } else {
-                void *gd = rkGameData();
-                void *args[2] = { gd, NULL };
-                f_runtime_invoke(sPrep, gView, args, &exc);
+        void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
+        if (vcls) {
+            void *iter = NULL; const void *m;
+            while ((m = f_class_get_methods(vcls, &iter))) {
+                const char *mn = f_method_get_name(m);
+                if (!mn) continue;
+                unsigned pc = f_method_get_param_count(m);
+                if (strcmp(mn, "PrepareTileObjects") == 0) {
+                    RKLOG(@"[rig] found PrepareTileObjects/%u", pc);
+                    if (!sPrep || (int)pc < sPrepN) { sPrep = (void *)m; sPrepN = (int)pc; }
+                }
+                if (strcmp(mn, "PrepareTileObject") == 0)
+                    RKLOG(@"[rig] found PrepareTileObject/%u", pc);
             }
-            RKLOG(@"[rig] PrepareTileObjects -> %s", exc ? "exception" : "ok");
         }
+        sVisualResolved = YES;
+        RKLOG(@"[rig] visual: UpdateCardData/%d PrepareTileObjects/%d",
+              sUpdateCardN, sPrepN);
+    }
+
+    // Per-tile visual refresh via TileContainer.UpdateCardData
+    if (sUpdateCard && f_runtime_invoke) {
+        int refreshed = 0;
+        for (size_t i = 0; i < cnt; i++) {
+            void *tc = elems[i]; if (!tc) continue;
+            void *card = *(void**)((char*)tc + OFF.tc_CardData); if (!card) continue;
+            int loc = *(int*)((char*)card + OFF.card_Location);
+            if (loc != 1) continue;
+            void *owner = *(void**)((char*)card + OFF.card_OwnerPlayerID);
+            NSString *os = owner ? decodeString(owner) : @"";
+            if (![os isEqualToString:gMyID]) continue;
+            void *exc = NULL;
+            if (sUpdateCardN == 0) {
+                f_runtime_invoke(sUpdateCard, tc, NULL, &exc);
+            } else if (sUpdateCardN == 1) {
+                void *a[1] = { card };
+                f_runtime_invoke(sUpdateCard, tc, a, &exc);
+            }
+            if (!exc) refreshed++; else break;
+        }
+        RKLOG(@"[rig] UpdateCardData: %d tiles refreshed", refreshed);
+    }
+
+    // Batch visual refresh via PrepareTileObjects (fallback)
+    if (sPrep && f_runtime_invoke) {
+        void *exc = NULL;
+        if (sPrepN == 0) {
+            f_runtime_invoke(sPrep, gView, NULL, &exc);
+        } else {
+            void *gd = rkGameData();
+            if (sPrepN == 1) {
+                void *a[1] = { gd };
+                f_runtime_invoke(sPrep, gView, a, &exc);
+            } else if (sPrepN == 2) {
+                void *a[2] = { gd, NULL };
+                f_runtime_invoke(sPrep, gView, a, &exc);
+            } else {
+                void *a[4] = { gd, NULL, NULL, NULL };
+                f_runtime_invoke(sPrep, gView, a, &exc);
+            }
+        }
+        RKLOG(@"[rig] PrepareTileObjects/%d -> %s", sPrepN, exc ? "exception" : "ok");
     }
 }
 
