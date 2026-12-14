@@ -499,17 +499,23 @@ static void ensureHooksMainThread(void) {
 // before firing the event.
 // Opt-in diagnostics: writes only when a file named rk_capture sits next to the
 // log, so normal play stays silent and a noisy build cannot spoil a game.
-static void RKLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1,2);
-static void RKLOG(NSString *fmt, ...) {
+// rkLogOn() is the same decision RKLOG makes, exposed so a caller can skip
+// building a diagnostic string nobody will write. Decided once per process.
+static NSString *gLogPath = nil;
+static BOOL rkLogOn(void) {
     static int on = -1;
-    static NSString *path = nil;
     if (on < 0) {
         NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
         on = [[NSFileManager defaultManager] fileExistsAtPath:
               [dir stringByAppendingPathComponent:@"rk_capture"]] ? 1 : 0;
-        path = [dir stringByAppendingPathComponent:@"rk_recon.log"];
+        gLogPath = [dir stringByAppendingPathComponent:@"rk_recon.log"];
     }
-    if (!on) return;
+    return on != 0;
+}
+static void RKLOG(NSString *fmt, ...) NS_FORMAT_FUNCTION(1,2);
+static void RKLOG(NSString *fmt, ...) {
+    if (!rkLogOn()) return;
+    NSString *path = gLogPath;
     va_list ap; va_start(ap, fmt);
     NSString *line = [[[NSString alloc] initWithFormat:fmt arguments:ap]
                       stringByAppendingString:@"\n"];
@@ -522,28 +528,41 @@ static void RKLOG(NSString *fmt, ...) {
 
 static BOOL rkApplyMove(void *md);      // defined below
 
-static void *rkBuildMove(NSArray *tilesOfSet, int targetX, int targetY, int attachTo) {
-    if (!tilesOfSet.count) return NULL;
+// Tiles are given as parallel arrays (card id, Card*), in the order the game
+// should receive them. The Card* is the one captured when the plan was built.
+static void *rkBuildMove(const int *ids, void *const *cards, int count,
+                         int targetX, int targetY, int attachTo) {
+    if (!ids || !cards || count <= 0) return NULL;
     if (!f_object_new || !f_object_get_class || !f_class_from_name ||
         !f_class_get_method_from_name || !f_runtime_invoke) return NULL;
-    void *cls = f_class_from_name(gAsmImg, "", "RmkbMovesData");
-    if (!cls) { return NULL; }
-    void *md = f_object_new(cls);
+    // Class and method pointers live as long as the process; cache them once
+    // resolved (never a NULL, so a too-early call simply retries next time).
+    static void *sCls = NULL, *sCtor = NULL, *sListCls = NULL, *sAdd = NULL;
+    if (!sCls) {
+        void *cls = f_class_from_name(gAsmImg, "", "RmkbMovesData");
+        if (!cls) { return NULL; }
+        sCls = cls;
+    }
+    if (!sCtor) sCtor = f_class_get_method_from_name(sCls, ".ctor", 0);
+    void *md = f_object_new(sCls);
     if (!md) { return NULL; }
-    void *ctor = f_class_get_method_from_name(cls, ".ctor", 0);
-    if (ctor) { void *exc = NULL; f_runtime_invoke(ctor, md, NULL, &exc);
-                if (exc) { return NULL; } }
+    if (sCtor) { void *exc = NULL; f_runtime_invoke(sCtor, md, NULL, &exc);
+                 if (exc) { return NULL; } }
     void *lst = *(void**)((char*)md + 0x30);
     if (!lst) { return NULL; }
     void *lcls = f_object_get_class(lst);
-    void *mAdd = lcls ? f_class_get_method_from_name(lcls, "Add", 1) : NULL;
-    if (!mAdd) { return NULL; }
-    for (NSDictionary *t in tilesOfSet) {
-        int idv = [t[@"id"] intValue];
+    if (!lcls) { return NULL; }
+    if (lcls != sListCls || !sAdd) {
+        void *mAdd = f_class_get_method_from_name(lcls, "Add", 1);
+        if (!mAdd) { return NULL; }
+        sListCls = lcls; sAdd = mAdd;
+    }
+    for (int k = 0; k < count; k++) {
+        int idv = ids[k];
         void *args[1] = { &idv }; void *exc = NULL;
-        f_runtime_invoke(mAdd, lst, args, &exc);
+        f_runtime_invoke(sAdd, lst, args, &exc);
         if (exc) { return NULL; }
-        void *card = (void *)(uintptr_t)[t[@"cptr"] unsignedLongLongValue];
+        void *card = cards[k];
         if (card) *(int*)((char*)card + 0x34) = 2;      // Card.MoveType, as the game sets
     }
     *(int*)((char*)md + 0x1c) = 2;                       // TargetLocation = Board
@@ -579,9 +598,14 @@ static BOOL rkApplyMove(void *md) {
     if (!md) return NO;
     if (!gView) gView = rkFindObject(gAsmImg, "", "RmkbGameView3D");
     if (!gView) { return NO; }
-    void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
-    void *mFire = vcls ? f_class_get_method_from_name(vcls, "FireMoveMadeEvent", 1) : NULL;
-    if (!mFire) { return NO; }
+    static void *sFire = NULL;                   // cached once resolved, never NULL
+    if (!sFire) {
+        if (!f_class_from_name || !f_class_get_method_from_name) return NO;
+        void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
+        sFire = vcls ? f_class_get_method_from_name(vcls, "FireMoveMadeEvent", 1) : NULL;
+    }
+    void *mFire = sFire;
+    if (!mFire || !f_runtime_invoke) { return NO; }
     void *args[1] = { md };
     void *exc = NULL;
     f_runtime_invoke(mFire, gView, args, &exc);
@@ -599,12 +623,19 @@ static BOOL rkApplyMove(void *md) {
 // anything — a wrong convention would fling every tile to a bogus spot.
 static void rkSyncVisuals(void) {
     if (!gView || !ensureImages()) return;
-    void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
-    void *trC  = f_class_from_name(gCoreImg, "UnityEngine", "Transform");
-    void *mWorld = vcls ? f_class_get_method_from_name(vcls, "GetBoardWorldPosition", 2) : NULL;
-    void *mGetPos = trC ? f_class_get_method_from_name(trC, "get_position", 0) : NULL;
-    void *mSetPos = trC ? f_class_get_method_from_name(trC, "set_position", 1) : NULL;
-    if (!mWorld || !mGetPos || !mSetPos) { return; }
+    if (!f_class_from_name || !f_class_get_method_from_name || !f_runtime_invoke) return;
+    // Method pointers are stable for the process; resolve once, never cache NULL.
+    static void *sWorld = NULL, *sGetPos = NULL, *sSetPos = NULL;
+    if (!sWorld || !sGetPos || !sSetPos) {
+        void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
+        void *trC  = f_class_from_name(gCoreImg, "UnityEngine", "Transform");
+        void *w = vcls ? f_class_get_method_from_name(vcls, "GetBoardWorldPosition", 2) : NULL;
+        void *g = trC ? f_class_get_method_from_name(trC, "get_position", 0) : NULL;
+        void *s = trC ? f_class_get_method_from_name(trC, "set_position", 1) : NULL;
+        if (!w || !g || !s) { return; }
+        sWorld = w; sGetPos = g; sSetPos = s;
+    }
+    void *mWorld = sWorld, *mGetPos = sGetPos, *mSetPos = sSetPos;
 
     // Board origin, from the view's own _boardGridXOffset/_boardGridYOffset (the
     // same pair rkBoardBounds reads). 100,100 is the observed default and only a
@@ -616,6 +647,18 @@ static void rkSyncVisuals(void) {
     size_t cnt = (arr && f_array_length) ? f_array_length(arr) : 0;
     if (!cnt) { return; }
     void **elems = (void**)((char*)arr + 0x20);
+
+    // The calibration pass already asked for (model position, actual position)
+    // of every board tile it looked at up to the one that calibrated; the apply
+    // pass would ask the same two questions again for those tiles. Nothing changes
+    // in between — pass 0 moves nothing, GetBoardWorldPosition depends only on
+    // the cell and the view, and each set_position in pass 1 moves only its own
+    // tile's transform — so pass 1 reuses those answers instead of re-invoking.
+    // Every tile still goes through the same comparison and the same writes.
+    enum { kSyncMemo = 160 };
+    struct { float w[3], p[3]; } memo[kSyncMemo];
+    unsigned char memoOK[kSyncMemo];
+    memset(memoOK, 0, sizeof(memoOK));
 
     BOOL calibrated = NO;
     int moved = 0;
@@ -630,19 +673,28 @@ static void rkSyncVisuals(void) {
             // "already in place" and repositioned nothing.
             void *card = *(void**)((char*)tc + 0x40); if (!card) continue;
             if (*(int*)((char*)card + 0x1c) != 2) continue;   // Card.Location != Board
-            // Board-origin-relative, measured: for cell(101,103) the tile sits at
-            // world (-4.61,-0.14) and GetBoardWorldPosition(1,3) returns exactly
-            // that, while passing the absolute cell returns (100.39,-160.14).
-            float gx = (float)(*(int*)((char*)card + 0x20) - bOrgX);
-            float gy = (float)(*(int*)((char*)card + 0x24) - bOrgY);
             void *exc = NULL;
-            void *wargs[2] = { &gx, &gy };
-            void *wbox = f_runtime_invoke(mWorld, gView, wargs, &exc);
-            if (exc || !wbox) continue;
-            float *w = (float*)((char*)wbox + 0x10);
-            void *pbox = f_runtime_invoke(mGetPos, transform, NULL, &exc);
-            if (exc || !pbox) continue;
-            float *p = (float*)((char*)pbox + 0x10);
+            float w[3], p[3];
+            if (pass == 1 && i < kSyncMemo && memoOK[i]) {
+                memcpy(w, memo[i].w, sizeof(w)); memcpy(p, memo[i].p, sizeof(p));
+            } else {
+                // Board-origin-relative, measured: for cell(101,103) the tile sits at
+                // world (-4.61,-0.14) and GetBoardWorldPosition(1,3) returns exactly
+                // that, while passing the absolute cell returns (100.39,-160.14).
+                float gx = (float)(*(int*)((char*)card + 0x20) - bOrgX);
+                float gy = (float)(*(int*)((char*)card + 0x24) - bOrgY);
+                void *wargs[2] = { &gx, &gy };
+                void *wbox = f_runtime_invoke(mWorld, gView, wargs, &exc);
+                if (exc || !wbox) continue;
+                memcpy(w, (char*)wbox + 0x10, sizeof(w));
+                void *pbox = f_runtime_invoke(mGetPos, transform, NULL, &exc);
+                if (exc || !pbox) continue;
+                memcpy(p, (char*)pbox + 0x10, sizeof(p));
+                if (pass == 0 && i < kSyncMemo) {
+                    memcpy(memo[i].w, w, sizeof(w)); memcpy(memo[i].p, p, sizeof(p));
+                    memoOK[i] = 1;
+                }
+            }
             float d = fabsf(w[0]-p[0]) + fabsf(w[1]-p[1]) + fabsf(w[2]-p[2]);
             if (pass == 0) {
                 if (d < 0.05f) { // this tile is already where the formula says
@@ -666,6 +718,10 @@ static void rkSyncVisuals(void) {
             *(int*)((char*)tc + 0x80) = *(int*)((char*)card + 0x1c);
             if (!exc) moved++;
         }
+        // Calibration is redone on every call on purpose, even after it has
+        // succeeded once for this view: it is also the guard that refuses to move
+        // anything when no board tile sits where the formula says (e.g. the only
+        // board tile is the one just moved), and skipping it would change that.
         if (pass == 0 && !calibrated) {
 
             return;
@@ -678,9 +734,26 @@ static void rkSyncVisuals(void) {
 // tile gather locates the view.
 static void *rkFindObject(const void *img, const char *ns, const char *name) {
     if (!ensureImages() || !f_runtime_invoke || !f_class_get_type || !f_type_get_object) return NULL;
-    void *objC = f_class_from_name(gCoreImg, "UnityEngine", "Object");
-    void *mFind = objC ? f_class_get_method_from_name(objC, "FindObjectsOfTypeAll", 1) : NULL;
-    void *cls = f_class_from_name(img, ns, name);
+    if (!f_class_from_name || !f_class_get_method_from_name || !img || !ns || !name) return NULL;
+    // Cached once resolved (never NULL). The class is cached for the last
+    // (image, namespace, name) asked for; the only caller asks for one class.
+    static void *sFind = NULL;
+    static void *sCls = NULL; static const void *sImg = NULL;
+    static char sNs[64], sName[64];
+    if (!sFind) {
+        void *objC = f_class_from_name(gCoreImg, "UnityEngine", "Object");
+        sFind = objC ? f_class_get_method_from_name(objC, "FindObjectsOfTypeAll", 1) : NULL;
+    }
+    void *cls = NULL;
+    if (sCls && sImg == img && strcmp(sNs, ns) == 0 && strcmp(sName, name) == 0) {
+        cls = sCls;
+    } else {
+        cls = f_class_from_name(img, ns, name);
+        if (cls && strlen(ns) < sizeof(sNs) && strlen(name) < sizeof(sName)) {
+            strcpy(sNs, ns); strcpy(sName, name); sImg = img; sCls = cls;
+        }
+    }
+    void *mFind = sFind;
     if (!mFind || !cls) return NULL;
     void *pv[1] = { f_type_get_object(f_class_get_type(cls)) };
     void *exc = NULL;
@@ -726,20 +799,347 @@ static BOOL rkBoardBounds(NSArray *tiles, int *x0, int *w, int *y0, int *h) {
     return YES;
 }
 
+// ================= AUTO tick core (pure C) =================
+// Everything one AUTO tick decides, written against plain structs so it can run
+// without the game (no ObjC, no il2cpp). The tick reads the live tiles into an
+// RKLiveTile array, indexes them once (rkIndexLive), and rkAutoStep walks the
+// set queue exactly as the original NSDictionary/NSSet version did:
+//   posOf[id]       -> rkLiveById   (array indexed by card id; linear fallback)
+//   occupied "x,y"  -> rkOccupied   (byte grid around the board; linear fallback)
+//   rowPop[gy]      -> rowHas       (byte per board row)
+// The fallbacks keep the answers exact for ids/cells outside the arrays, so the
+// decisions do not depend on the array sizes.
+// RK_AUTO_CORE_BEGIN
+typedef struct { int id, loc, gx, gy; } RKLiveTile;
+
+enum { RK_ID_CAP = 512, RK_GRID = 128, RK_GOFF = 16, RK_ROWCAP = 128 };
+
+typedef struct {
+    const RKLiveTile *t; int n;
+    int bx, by, bw, bh;            // board rectangle, as read when the run started
+    int leftmost;                  // min gx of board tiles, or bx when there are none
+    int byId[RK_ID_CAP];           // card id -> index into t, -1 if absent
+    unsigned char occ[RK_GRID][RK_GRID];   // [y][x] relative to (bx-RK_GOFF, by-RK_GOFF)
+    unsigned char rowHas[RK_ROWCAP];       // a board tile sits on row by+r
+} RKLiveIndex;
+
+// Per-set state that persists across ticks (was the NSMutableDictionary `cur`).
+typedef struct {
+    int defer;                     // "defer"
+    int reseeded;                  // "reseeded"
+    int hasAnchor, anchorId, anchorX;              // "anchorId" / "anchorX"
+    int hasSig, sigTx, sigTy, sigAttach, sigStart, sigLen, sigN;   // "sig" / "sigN"
+} RKSetState;
+
+typedef struct { int off, n; RKSetState st; } RKPlanSet;   // ids[off .. off+n)
+
+typedef struct {
+    const int *ids;                // card ids of every set, back to back
+    RKPlanSet *sets;
+    int *queue;                    // set indices; queue[0] is the set being worked
+    int qcount;
+} RKPlan;
+
+typedef struct {
+    int set;                       // plan set index the move belongs to
+    int start, len;                // moved tiles: ids[off+start .. off+start+len)
+    int tx, ty, attach;
+    int coreI, coreLen, coreRow, coreL, coreR, n;   // for the log line
+    int rep;                       // how many times in a row this exact move was chosen
+} RKMove;
+
+// One pass over the live tiles fills every lookup the tick needs.
+static void rkIndexLive(RKLiveIndex *L, const RKLiveTile *t, int n,
+                        int bx, int by, int bw, int bh) {
+    L->t = t; L->n = n > 0 ? n : 0;
+    L->bx = bx; L->by = by; L->bw = bw; L->bh = bh;
+    memset(L->byId, 0xff, sizeof(L->byId));                // all -1
+    memset(L->occ, 0, sizeof(L->occ));
+    memset(L->rowHas, 0, sizeof(L->rowHas));
+    int leftmost = INT_MAX;
+    for (int i = 0; i < L->n; i++) {
+        const RKLiveTile *p = &t[i];
+        if (p->id >= 0 && p->id < RK_ID_CAP) L->byId[p->id] = i;   // last one wins, as in posOf
+        if (p->loc != 2) continue;
+        if (p->gx < leftmost) leftmost = p->gx;
+        long long rx = (long long)p->gx - bx + RK_GOFF, ry = (long long)p->gy - by + RK_GOFF;
+        if (rx >= 0 && rx < RK_GRID && ry >= 0 && ry < RK_GRID) L->occ[ry][rx] = 1;
+        long long dr = (long long)p->gy - by;
+        if (dr >= 0 && dr < RK_ROWCAP) L->rowHas[dr] = 1;
+    }
+    L->leftmost = leftmost == INT_MAX ? bx : leftmost;
+}
+
+static const RKLiveTile *rkLiveById(const RKLiveIndex *L, int id) {
+    if (id >= 0 && id < RK_ID_CAP) {
+        int k = L->byId[id];
+        return (k >= 0 && k < L->n) ? &L->t[k] : NULL;
+    }
+    for (int k = L->n - 1; k >= 0; k--) if (L->t[k].id == id) return &L->t[k];
+    return NULL;
+}
+
+// Is there a board tile at exactly (x, y)?
+static int rkOccupied(const RKLiveIndex *L, int x, int y) {
+    long long rx = (long long)x - L->bx + RK_GOFF, ry = (long long)y - L->by + RK_GOFF;
+    if (rx >= 0 && rx < RK_GRID && ry >= 0 && ry < RK_GRID) return L->occ[ry][rx];
+    for (int k = 0; k < L->n; k++)
+        if (L->t[k].loc == 2 && L->t[k].gx == x && L->t[k].gy == y) return 1;
+    return 0;
+}
+
+static int rkRowHas(const RKLiveIndex *L, int r) {   // r = row offset from by, r >= 0
+    if (r >= 0 && r < RK_ROWCAP) return L->rowHas[r];
+    for (int k = 0; k < L->n; k++)
+        if (L->t[k].loc == 2 && L->t[k].gy == L->by + r) return 1;
+    return 0;
+}
+
+// How many of the set's tiles starting at index i already sit side by side
+// (same location, same row, ascending cells).
+static int rkRunFrom(const RKLiveIndex *L, const int *ids, int n, int i) {
+    if (i < 0 || i >= n) return 0;
+    const RKLiveTile *pi = rkLiveById(L, ids[i]);
+    if (!pi) return 0;
+    int loc = pi->loc, row = pi->gy, prev = pi->gx, len = 1;
+    for (int j = i + 1; j < n; j++) {
+        const RKLiveTile *pj = rkLiveById(L, ids[j]);
+        if (!pj || pj->loc != loc) break;
+        if (pj->gy != row || pj->gx != prev + 1) break;
+        prev = pj->gx; len++;
+    }
+    return len;
+}
+
+// Same idea backwards: the run that ENDS at index i (1 for i <= 0).
+static int rkRunEndingAt(const RKLiveIndex *L, const int *ids, int n, int i) {
+    if (i >= n) return 0;   // never asked for; keeps ids[] in bounds
+    int st = i;
+    while (st > 0) {
+        const RKLiveTile *pa = rkLiveById(L, ids[st - 1]);
+        const RKLiveTile *pb = rkLiveById(L, ids[st]);
+        if (!pa || !pb) break;
+        if (pa->loc != pb->loc) break;
+        if (pa->gy != pb->gy) break;
+        if (pa->gx + 1 != pb->gx) break;
+        st--;
+    }
+    return i - st + 1;
+}
+
+// A clean strip for a new set: an untouched row first (next to the existing
+// content), else `need`+1 free cells with a blank on the left, else 2.
+static int rkFreeStrip(const RKLiveIndex *L, int need, int *ox, int *oy) {
+    int bx = L->bx, by = L->by, bw = L->bw, bh = L->bh;
+    for (int r = 0; r <= bh; r++)
+        if (!rkRowHas(L, r)) { *ox = L->leftmost; *oy = by + r; return 1; }
+    for (int pass = 0; pass < 2; pass++) {
+        int want = pass == 0 ? need : 1;
+        for (int r = 0; r <= bh; r++)
+            for (int c = 0; c < bw; c++) {
+                if (rkOccupied(L, bx + c - 1, by + r)) continue;
+                int room = 1;
+                for (int q = 0; q <= want && room; q++)
+                    if (rkOccupied(L, bx + c + q, by + r)) room = 0;
+                if (!room) continue;
+                *ox = bx + c; *oy = by + r; return 1;
+            }
+    }
+    return 0;
+}
+
+static void rkQueuePop(RKPlan *P) {
+    if (P->qcount <= 0) return;
+    memmove(P->queue, P->queue + 1, sizeof(int) * (size_t)(P->qcount - 1));
+    P->qcount--;
+}
+static void rkQueueRotate(RKPlan *P) {             // front to back
+    if (P->qcount <= 1) return;
+    int f = P->queue[0];
+    memmove(P->queue, P->queue + 1, sizeof(int) * (size_t)(P->qcount - 1));
+    P->queue[P->qcount - 1] = f;
+}
+
+// Work the queue for one acting tick: settle as many sets as need no move, and
+// stop at the first move (returns 1, *mv filled, the set stays at the front) or
+// when the queue empties / 32 spins pass (returns 0). Updates *idle and the
+// per-set state exactly like the NSMutableDictionary version did.
+static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKMove *mv) {
+    int spins = 0;
+    while (P->qcount > 0 && spins++ < 32) {
+        int si = P->queue[0];
+        RKPlanSet *ps = &P->sets[si];
+        RKSetState *st = &ps->st;
+        const int *ids = P->ids + ps->off;
+        int n = ps->n;
+        if (n <= 0) { rkQueuePop(P); (*idle)++; continue; }   // never planned (sets have >= 3)
+
+        // Anchor on the longest run of the set already consecutive on the board.
+        int coreI = -1, coreLen = 0, coreRow = 0, coreL = 0;
+        for (int i = 0; i < n; i++) {
+            const RKLiveTile *pi = rkLiveById(L, ids[i]);
+            if (!pi || pi->loc != 2) continue;
+            int row = pi->gy, x0 = pi->gx, len = 1, prev = x0;
+            for (int j = i + 1; j < n; j++) {
+                const RKLiveTile *pj = rkLiveById(L, ids[j]);
+                if (!pj || pj->loc != 2) break;
+                if (pj->gy != row || pj->gx != prev + 1) break;
+                prev = pj->gx; len++;
+            }
+            if (len > coreLen) { coreLen = len; coreI = i; coreRow = row; coreL = x0; }
+        }
+        int coreR = coreL + coreLen - 1;
+
+        if (coreLen == n) {                       // whole set together — just check its ends
+            int clean = !rkOccupied(L, coreL - 1, coreRow) && !rkOccupied(L, coreR + 1, coreRow);
+            if (clean) { rkQueuePop(P); *idle = 0; continue; }
+            int d = st->defer;
+            if (d <= P->qcount) { st->defer = d + 1; rkQueueRotate(P); continue; }
+        }
+
+        int start = 0, len = 0, tx = INT_MIN, ty = 0, attach = -1;
+        if (robot && coreLen == 0) {
+            int fx, fy;
+            if (!rkFreeStrip(L, n, &fx, &fy)) { rkQueuePop(P); (*idle)++; continue; }
+            start = 0; len = n; tx = fx; ty = fy; attach = -1;
+        } else {
+            // Anchor watch: compared against this set's anchor from its last pass.
+            int hasA = coreLen != 0;
+            int aId = hasA ? ids[coreI] : 0, aNow = hasA ? coreL : INT_MIN;
+            int anchorSlid = 0;
+            if (hasA && st->hasAnchor && st->anchorId == aId) anchorSlid = (st->anchorX != aNow);
+            if (hasA) { st->hasAnchor = 1; st->anchorId = aId; st->anchorX = aNow; }
+            int loneInCrowd = (coreLen == 1 && anchorSlid && !st->reseeded);
+
+            if (coreLen >= 1 && !loneInCrowd) {
+                int m = coreI + coreLen;
+                if (m < n) {                              // grow to the right
+                    int Ln = rkRunFrom(L, ids, n, m); if (Ln < 1) Ln = 1;
+                    start = m; len = Ln;
+                    tx = coreR + 1; ty = coreRow; attach = ids[m - 1];
+                } else {                                  // grow to the left
+                    if (coreI <= 0) {
+                        // Only reachable for a complete set whose end is touched
+                        // after its defers ran out: there is nothing left of it to
+                        // move. The NSArray version asked for the range (-1, 1)
+                        // here and threw NSRangeException (an uncaught exception
+                        // in a timer block — a crash). Give up on the set instead,
+                        // counted like any set we could not act on.
+                        rkQueuePop(P); (*idle)++; continue;
+                    }
+                    int Ln = rkRunEndingAt(L, ids, n, coreI - 1); if (Ln < 1) Ln = 1;
+                    start = coreI - Ln; len = Ln;
+                    tx = coreL; ty = coreRow; attach = ids[coreI];
+                }
+            } else {
+                // Seed the set: the largest run it already has, moved somewhere stable.
+                int bestI = 0, bestL = 0;
+                for (int i = 0; i < n; i++) {
+                    int Ln = rkRunFrom(L, ids, n, i);
+                    if (Ln > bestL) { bestL = Ln; bestI = i; }
+                }
+                if (bestL < 1) { bestL = 1; bestI = 0; }
+                int fx, fy;
+                if (!rkFreeStrip(L, n, &fx, &fy)) { rkQueuePop(P); (*idle)++; continue; }
+                start = bestI; len = bestL;
+                tx = fx + (bestI > 0 ? 1 : 0); ty = fy;   // leave a cell for what goes before
+                if (coreLen >= 1) st->reseeded = 1;      // one relocation per set
+            }
+        }
+
+        // Stall watch: same (tx, ty, attach, moved ids) as this set's last move?
+        int same = st->hasSig && st->sigTx == tx && st->sigTy == ty &&
+                   st->sigAttach == attach && st->sigLen == len;
+        for (int k = 0; same && k < len; k++)
+            if (ids[st->sigStart + k] != ids[start + k]) same = 0;
+        int rep = same ? st->sigN + 1 : 0;
+        st->hasSig = 1; st->sigTx = tx; st->sigTy = ty; st->sigAttach = attach;
+        st->sigStart = start; st->sigLen = len; st->sigN = rep;
+
+        mv->set = si; mv->start = start; mv->len = len;
+        mv->tx = tx; mv->ty = ty; mv->attach = attach;
+        mv->coreI = coreI; mv->coreLen = coreLen; mv->coreRow = coreRow;
+        mv->coreL = coreL; mv->coreR = coreR; mv->n = n; mv->rep = rep;
+        return 1;
+    }
+    return 0;
+}
+// RK_AUTO_CORE_END
+
+// Lean live read for the AUTO tick: card id, location and grid cell of every
+// tile, straight from the view's TileContainer[] and each container's Card —
+// no runtime invokes, no ObjC objects. Returns the count (0 = nothing readable)
+// and points *out at a buffer reused across calls (main thread only).
+//
+// Which tiles count as live. rkGatherTiles keeps a tile when its container,
+// transform, card and card value are all non-null, and then additionally drops
+// it when Transform.get_position or Camera.WorldToScreenPoint fails or returns
+// null, or when it projects behind the camera (z <= 0). The pointer checks are
+// kept here verbatim (they are plain field reads). The other three need the two
+// invokes this reader exists to avoid, and for the tiles the tick looks at they
+// do not fire: board tiles lie on the board in front of the camera (off-screen
+// is not behind it), and a rack tile of mine is drawn in front of it too. The
+// only way they fire is a transform whose native object is gone or a missing
+// main camera — a torn-down scene, where the model (the Card) is what the game
+// itself goes by. So board occupancy here is exactly what the Cards say.
+static int rkReadLiveTiles(void *view, RKLiveTile **out) {
+    static RKLiveTile *buf = NULL;
+    static size_t cap = 0;
+    *out = buf;
+    if (!view || !f_array_length) return 0;
+    void *arr = *(void**)((char*)view + 0x140);          // Tiles : TileContainer[]
+    if (!arr) return 0;
+    size_t cnt = f_array_length(arr);
+    if (cnt == 0 || cnt > (1u << 20)) return 0;          // 106 in practice
+    if (cnt > cap) {
+        size_t ncap = cnt < 256 ? 256 : cnt;
+        RKLiveTile *nb = (RKLiveTile *)realloc(buf, ncap * sizeof(RKLiveTile));
+        if (!nb) return 0;
+        buf = nb; cap = ncap; *out = buf;
+    }
+    void **elems = (void**)((char*)arr + 0x20);
+    int n = 0;
+    for (size_t i = 0; i < cnt; i++) {
+        void *tc = elems[i]; if (!tc) continue;
+        void *transform = *(void**)((char*)tc + 0x48);
+        void *card = *(void**)((char*)tc + 0x40);
+        if (!transform || !card) continue;
+        void *val = *(void**)((char*)card + 0x38); if (!val) continue;
+        RKLiveTile *t = &buf[n++];
+        t->id  = *(int*)((char*)card + 0x18);
+        t->loc = *(int*)((char*)card + 0x1c);
+        t->gx  = *(int*)((char*)card + 0x20);
+        t->gy  = *(int*)((char*)card + 0x24);
+    }
+    return n;
+}
+
+// Lookup tables for the AUTO tick (~20 KB), rebuilt each acting tick; main thread only.
+static RKLiveIndex gAutoIndex;
+
 static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) {
     if (!ensureImages()) { return nil; }
     if (!f_runtime_invoke || !f_class_get_type || !f_type_get_object ||
         !f_class_from_name || !f_class_get_method_from_name) { return nil; }
-    void *objC = f_class_from_name(gCoreImg, "UnityEngine", "Object");
-    void *camC = f_class_from_name(gCoreImg, "UnityEngine", "Camera");
-    void *trC  = f_class_from_name(gCoreImg, "UnityEngine", "Transform");
-    void *viewC = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
-    if (!objC || !camC || !trC || !viewC) return nil;
-    void *mFind = f_class_get_method_from_name(objC, "FindObjectsOfTypeAll", 1);
-    void *mMain = f_class_get_method_from_name(camC, "get_main", 0);
-    void *mW2S  = f_class_get_method_from_name(camC, "WorldToScreenPoint", 1);
-    void *mPos  = f_class_get_method_from_name(trC,  "get_position", 0);
-    if (!mFind || !mMain || !mW2S || !mPos) return nil;
+    // Class/method pointers are stable for the process lifetime: resolve them
+    // once, and only commit to the cache when every one of them resolved. The
+    // view itself is still looked up on every call (a cached view could be a
+    // destroyed object by the next match).
+    static void *sViewC = NULL, *sFind = NULL, *sMain = NULL, *sW2S = NULL, *sPos = NULL;
+    if (!sViewC || !sFind || !sMain || !sW2S || !sPos) {
+        void *objC = f_class_from_name(gCoreImg, "UnityEngine", "Object");
+        void *camC = f_class_from_name(gCoreImg, "UnityEngine", "Camera");
+        void *trC  = f_class_from_name(gCoreImg, "UnityEngine", "Transform");
+        void *viewC = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
+        if (!objC || !camC || !trC || !viewC) return nil;
+        void *find = f_class_get_method_from_name(objC, "FindObjectsOfTypeAll", 1);
+        void *main = f_class_get_method_from_name(camC, "get_main", 0);
+        void *w2s  = f_class_get_method_from_name(camC, "WorldToScreenPoint", 1);
+        void *pos  = f_class_get_method_from_name(trC,  "get_position", 0);
+        if (!find || !main || !w2s || !pos) return nil;
+        sViewC = viewC; sFind = find; sMain = main; sW2S = w2s; sPos = pos;
+    }
+    void *viewC = sViewC, *mFind = sFind, *mMain = sMain, *mW2S = sW2S, *mPos = sPos;
 
     void *exc = NULL;
     void *vType = f_type_get_object(f_class_get_type(viewC));
@@ -1376,7 +1776,50 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     // landed.
     [gAutoTimer invalidate];
     [self styleAuto:YES];
-    __block NSMutableArray *sq = [plans mutableCopy];
+
+    // The plan's tile lists are fixed for the run, so pull out once, as C arrays,
+    // what the tick needs from them: each set's card ids (the decision), the Card*
+    // captured with them (rkBuildMove writes MoveType through it), and colour and
+    // number (log lines only). Per-set state that used to live in the plan dicts
+    // ("defer", "reseeded", "anchorId"/"anchorX", "sig"/"sigN") moves to
+    // RKSetState. The NSMutableData blocks are owned by the timer block and go
+    // away with it.
+    NSUInteger nSets = plans.count, nTiles = 0;
+    for (NSDictionary *p in plans) nTiles += [p[@"tiles"] count];
+    NSMutableData *planMem  = [NSMutableData dataWithLength:sizeof(RKPlan)];
+    NSMutableData *setMem   = [NSMutableData dataWithLength:MAX(nSets, (NSUInteger)1) * sizeof(RKPlanSet)];
+    NSMutableData *queueMem = [NSMutableData dataWithLength:MAX(nSets, (NSUInteger)1) * sizeof(int)];
+    NSMutableData *idMem    = [NSMutableData dataWithLength:MAX(nTiles, (NSUInteger)1) * sizeof(int)];
+    NSMutableData *cardMem  = [NSMutableData dataWithLength:MAX(nTiles, (NSUInteger)1) * sizeof(void *)];
+    NSMutableData *faceMem  = [NSMutableData dataWithLength:MAX(nTiles, (NSUInteger)1) * 2 * sizeof(int)];
+    NSArray *planKeep = @[ planMem, setMem, queueMem, idMem, cardMem, faceMem ];
+    RKPlan *plan = (RKPlan *)planMem.mutableBytes;
+    RKPlanSet *planSets = (RKPlanSet *)setMem.mutableBytes;   // zero-filled
+    int *planQueue = (int *)queueMem.mutableBytes;
+    int *planIds = (int *)idMem.mutableBytes;
+    void **planCards = (void **)cardMem.mutableBytes;
+    int *planFace = (int *)faceMem.mutableBytes;               // [2k] colour, [2k+1] number
+    {
+        int off = 0;
+        for (NSUInteger s = 0; s < nSets; s++) {
+            NSDictionary *p = plans[s];
+            NSArray *ts = p[@"tiles"];
+            planSets[s].off = off;
+            planSets[s].n = (int)ts.count;
+            planSets[s].st.defer = [p[@"defer"] intValue];
+            planQueue[s] = (int)s;
+            for (NSDictionary *t in ts) {
+                planIds[off] = [t[@"id"] intValue];
+                planCards[off] = (void *)(uintptr_t)[t[@"cptr"] unsignedLongLongValue];
+                planFace[2 * off] = [t[@"c"] intValue];
+                planFace[2 * off + 1] = [t[@"n"] intValue];
+                off++;
+            }
+        }
+        plan->ids = planIds; plan->sets = planSets; plan->queue = planQueue;
+        plan->qcount = (int)nSets;
+    }
+
     __block int ticks = 0, done = 0, idle = 0;
     __block NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();   // to report how long a run takes
     __block NSTimeInterval acc = 0;
@@ -1384,271 +1827,76 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
         acc += kAutoPoll;
         if (acc + 1e-6 < gAutoTick) return;
         acc = 0;
-        CGFloat hh = gWin.bounds.size.height, sc = gWin.screen.scale ?: [UIScreen mainScreen].scale;
-        NSArray *live = rkGatherTiles(hh, sc);
-        if (++ticks > 300 || !sq.count || !live.count || idle > 30) {
+        (void)planKeep;                      // keeps the plan arrays alive with the timer
+        // Positions are re-read from the live game objects on every acting tick
+        // (the game compacts rows as moves land), but only the four fields the
+        // decision uses — see rkReadLiveTiles. gView is the view rkGatherTiles
+        // found when this run started (or refreshed since); rkApplyMove and
+        // rkSyncVisuals dereference the same pointer.
+        RKLiveTile *live = NULL;
+        int liveN = rkReadLiveTiles(gView, &live);
+        if (++ticks > 300 || !plan->qcount || !liveN || idle > 30) {
             [tm invalidate]; gAutoTimer = nil;
             [RKOverlay styleAuto:NO];
 
             // Report elapsed time: a turn is on a 30 s clock, so whether a run
             // fits is a measurement, not a guess.
             [RKOverlay toast:[NSString stringWithFormat:@"자동배치 종료 — %d수 %.1f초 (남은 세트 %lu)",
-                              done, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)sq.count]];
+                              done, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount]];
             return;
         }
-        NSMutableDictionary *posOf = [NSMutableDictionary dictionary];
-        NSMutableSet *occupied = [NSMutableSet set];
-        for (NSDictionary *t in live) {
-            posOf[t[@"id"]] = t;
-            if ([t[@"loc"] intValue] == 2)
-                [occupied addObject:[NSString stringWithFormat:@"%@,%@", t[@"gx"], t[@"gy"]]];
-        }
+        RKLiveIndex *L = &gAutoIndex;
+        rkIndexLive(L, live, liveN, bx, by, bw, bh);
 
         // Handle as many bookkeeping steps as needed in this tick and stop only
-        // once a move actually goes out. Finishing a set used to `return`, so the
-        // whole pacing interval elapsed with nothing happening — that was the
-        // pause between sets.
-        int spins = 0;
-        while (sq.count && spins++ < 32) {
-        NSMutableDictionary *cur = sq[0];
-        NSArray *stiles = cur[@"tiles"];
-        int n = (int)stiles.count;
+        // once a move actually goes out (rkAutoStep). Finishing a set used to
+        // `return`, so the whole pacing interval elapsed with nothing happening —
+        // that was the pause between sets.
+        RKMove mv;
+        if (!rkAutoStep(L, plan, gRobotMode ? 1 : 0, &idle, &mv)) return;
+        if (mv.set < 0 || mv.set >= (int)nSets) return;   // cannot happen; guards the indexing
+        int base = planSets[mv.set].off + mv.start;
 
-        // Anchor on the longest run of the set that is ALREADY consecutive on the
-        // board, wherever it sits in the set — not just a prefix starting at tile
-        // 0. With a prefix rule, a set whose tiles 1..3 are already together but
-        // whose tile 0 is still in the rack counted as nothing done, so the whole
-        // set got torn down and rebuilt to add one tile.
-        int coreI = -1, coreLen = 0, coreRow = 0, coreL = 0;
-        for (int i = 0; i < n; i++) {
-            NSDictionary *pi = posOf[((NSDictionary *)stiles[i])[@"id"]];
-            if (!pi || [pi[@"loc"] intValue] != 2) continue;
-            int row = [pi[@"gy"] intValue], x0 = [pi[@"gx"] intValue], len = 1, prev = x0;
-            for (int j = i + 1; j < n; j++) {
-                NSDictionary *pj = posOf[((NSDictionary *)stiles[j])[@"id"]];
-                if (!pj || [pj[@"loc"] intValue] != 2) break;
-                if ([pj[@"gy"] intValue] != row || [pj[@"gx"] intValue] != prev + 1) break;
-                prev = [pj[@"gx"] intValue]; len++;
-            }
-            if (len > coreLen) { coreLen = len; coreI = i; coreRow = row; coreL = x0; }
-        }
-        int coreR = coreL + coreLen - 1;
-
-        // How many of the set's tiles starting at index i already sit side by side
-        // (same row, ascending cells) — in the rack or on the board. Those can ride
-        // along in a single move, since MovedCards is a list and the game drags a
-        // contiguous block as one unit. Sending them one at a time was pure waste.
-        int (^runFrom)(int) = ^int(int i) {
-            NSDictionary *pi = posOf[((NSDictionary *)stiles[i])[@"id"]];
-            if (!pi) return 0;
-            int loc = [pi[@"loc"] intValue], row = [pi[@"gy"] intValue], prev = [pi[@"gx"] intValue];
-            int len = 1;
-            for (int j = i + 1; j < n; j++) {
-                NSDictionary *pj = posOf[((NSDictionary *)stiles[j])[@"id"]];
-                if (!pj || [pj[@"loc"] intValue] != loc) break;
-                if ([pj[@"gy"] intValue] != row || [pj[@"gx"] intValue] != prev + 1) break;
-                prev = [pj[@"gx"] intValue]; len++;
-            }
-            return len;
-        };
-        // Same idea backwards: the run that ENDS at index i.
-        int (^runEndingAt)(int) = ^int(int i) {
-            int st = i;
-            while (st > 0) {
-                NSDictionary *pa = posOf[((NSDictionary *)stiles[st - 1])[@"id"]];
-                NSDictionary *pb = posOf[((NSDictionary *)stiles[st])[@"id"]];
-                if (!pa || !pb) break;
-                if ([pa[@"loc"] intValue] != [pb[@"loc"] intValue]) break;
-                if ([pa[@"gy"] intValue] != [pb[@"gy"] intValue]) break;
-                if ([pa[@"gx"] intValue] + 1 != [pb[@"gx"] intValue]) break;
-                st--;
-            }
-            return i - st + 1;
-        };
-
-        NSMutableDictionary *rowPop = [NSMutableDictionary dictionary];
-        for (NSDictionary *t in live)
-            if ([t[@"loc"] intValue] == 2)
-                rowPop[t[@"gy"]] = @([rowPop[t[@"gy"]] intValue] + 1);
-
-        // Finding a clean strip: a run of `need` free cells with a blank on the
-        // left, so the first tile cannot merge into a foreign block.
-        int (^freeStrip)(int, int *, int *) = ^int(int need, int *ox, int *oy) {
-            // An untouched row first: a set seeded there cannot be shoved about.
-            // As other sets take tiles out of a busy row the game compacts it, a
-            // lone anchor slides left every tick and the tile trying to join never
-            // catches up.
-            // Put a new set next to the board's existing content rather than in
-            // the far corner. Flinging a tile from (109,101) to (92,107) is what
-            // makes the run look like it is thrashing about.
-            int leftmost = INT_MAX;
-            for (NSDictionary *t in live)
-                if ([t[@"loc"] intValue] == 2) leftmost = MIN(leftmost, [t[@"gx"] intValue]);
-            if (leftmost == INT_MAX) leftmost = bx;
-            for (int r = 0; r <= bh; r++)
-                if (![rowPop objectForKey:@(by + r)]) { *ox = leftmost; *oy = by + r; return 1; }
-            for (int pass = 0; pass < 2; pass++) {
-                int want = pass == 0 ? need : 1;
-                for (int r = 0; r <= bh; r++)
-                    for (int c = 0; c < bw; c++) {
-                        if ([occupied containsObject:
-                             [NSString stringWithFormat:@"%d,%d", bx + c - 1, by + r]]) continue;
-                        BOOL room = YES;
-                        for (int q = 0; q <= want && room; q++)
-                            if ([occupied containsObject:
-                                 [NSString stringWithFormat:@"%d,%d", bx + c + q, by + r]]) room = NO;
-                        if (!room) continue;
-                        *ox = bx + c; *oy = by + r; return 1;
-                    }
-            }
-            return 0;
-        };
-
-        if (coreLen == n) {                       // whole set together — just check its ends
-            BOOL clean = ![occupied containsObject:[NSString stringWithFormat:@"%d,%d", coreL - 1, coreRow]] &&
-                         ![occupied containsObject:[NSString stringWithFormat:@"%d,%d", coreR + 1, coreRow]];
-            if (clean) { [sq removeObjectAtIndex:0]; idle = 0; continue; }
-            // Assembled correctly, only a neighbour touching an end. That
-            // neighbour is usually a tile another pending set is about to take
-            // away, so wait a cycle instead of tearing down a set that is already
-            // right and rebuilding it somewhere else — that was pure motion.
-            int d = [cur[@"defer"] intValue];
-            if (d <= (int)sq.count) {
-                cur[@"defer"] = @(d + 1);
-                [sq addObject:cur]; [sq removeObjectAtIndex:0];
-                continue;
-            }
-        }
-
-        // Move only what a player could actually pick up: one tile, or tiles that
-        // are already side by side. Handing the game a set scattered across the
-        // board and the rack in a single move works, but it is not a gesture a
-        // human can make.
-        //
-        // Assembly is therefore: put the biggest grabbable piece down in an empty
-        // row, then bring the other pieces onto its edge naming the card to attach
-        // to. Attaching is what actually merges them — dropping a loose tile
-        // *beside* a block just gets it pushed away again.
-        NSArray *moveTiles = nil;
-        int tx = INT_MIN, ty = 0, attach = -1;
-
-        if (gRobotMode && coreLen == 0) {
-            // Robot mode lays a whole set down in one move — but only a set that has
-            // no tiles on the board yet. The game accepts the tiles as a set, so
-            // there is no anchor to slide and nothing to chase; it just is not a
-            // gesture a player could make, picking tiles out of the rack all at once.
-            //
-            // Once part of the set is already on the board, fall through to the
-            // human path instead: reuse what is placed (the core) and grow it,
-            // rather than tearing the set down and re-laying it in free space — which
-            // on a tight board could not find room and dropped the set outright.
-            int fx, fy;
-            if (!freeStrip(n, &fx, &fy)) { [sq removeObjectAtIndex:0]; idle++; continue; }
-            moveTiles = stiles; tx = fx; ty = fy; attach = -1;
-        } else {
-
-        // Relocating a lone anchor out of a busy row helps only once. When no
-        // empty row exists freeStrip hands back a slot in a busy row, and then the
-        // tile just placed is immediately "a lone anchor in a busy row" again —
-        // the condition re-triggers on its own result and the set never grows
-        // (logged: K3 cycling 105 -> 107 -> 109 -> 105 forever).
-        // Relocate an anchor only once it is demonstrably being pushed around.
-        //
-        // "Its row has other tiles in it" is too broad — plenty of sets assemble
-        // fine in a busy row. But dropping the check entirely brings back the
-        // chase: as other sets take tiles out of a row the game compacts it, the
-        // anchor slides left every tick and the tile trying to join trails one
-        // column behind forever (R10 after an anchor going 106 -> 104 -> 103).
-        // So watch the anchor: if it has shifted since the last tick, that row is
-        // moving underneath us and the set needs solid ground.
-        NSNumber *anchorId = coreLen ? ((NSDictionary *)stiles[coreI])[@"id"] : nil;
-        int anchorNow = coreLen ? coreL : INT_MIN;
-        BOOL anchorSlid = NO;
-        if (anchorId && [cur[@"anchorId"] isEqual:anchorId]) {
-            anchorSlid = ([cur[@"anchorX"] intValue] != anchorNow);
-        }
-        if (anchorId) { cur[@"anchorId"] = anchorId; cur[@"anchorX"] = @(anchorNow); }
-        BOOL loneInCrowd = (coreLen == 1 && anchorSlid && ![cur[@"reseeded"] boolValue]);
-
-        if (coreLen >= 1 && !loneInCrowd) {
-            int m = coreI + coreLen;
-            if (m < n) {                                  // grow to the right
-                int L = MAX(1, runFrom(m));
-                moveTiles = [stiles subarrayWithRange:NSMakeRange(m, L)];
-                tx = coreR + 1; ty = coreRow;
-                attach = [((NSDictionary *)stiles[m - 1])[@"id"] intValue];
-            } else {                                      // grow to the left
-                int L = MAX(1, runEndingAt(coreI - 1));
-                moveTiles = [stiles subarrayWithRange:NSMakeRange(coreI - L, L)];
-                // Insert AT the core's first cell, not L cells to its left. A drop
-                // shoves everything from that cell rightwards to make room, so
-                // aiming left of the core pushed the core away by exactly the
-                // number of tiles inserted and left that many blank cells in
-                // between — the tiles then chased the core across the row
-                // (R7/R8 following a core from 103 to 105 to 107 to 109). Landing
-                // on the core's own cell puts them immediately to its left.
-                tx = coreL; ty = coreRow;
-                attach = [((NSDictionary *)stiles[coreI])[@"id"] intValue];
-            }
-        } else {
-            // Seed the set: the largest run it already has, moved somewhere stable.
-            int bestI = 0, bestL = 0;
-            for (int i = 0; i < n; i++) {
-                int L = runFrom(i);
-                if (L > bestL) { bestL = L; bestI = i; }
-            }
-            if (bestL < 1) { bestL = 1; bestI = 0; }
-            int fx, fy;
-            if (!freeStrip(n, &fx, &fy)) { [sq removeObjectAtIndex:0]; idle++; continue; }
-            moveTiles = [stiles subarrayWithRange:NSMakeRange(bestI, bestL)];
-            // leave a cell for whatever belongs before this piece
-            tx = fx + (bestI > 0 ? 1 : 0); ty = fy;
-            if (coreLen >= 1) cur[@"reseeded"] = @YES;   // one relocation per set
-        }
-
-        }
-
-        {
-            static const char *CC[4] = { "K", "Bl", "R", "Y" };
+        static const char *CC[4] = { "K", "Bl", "R", "Y" };
+        if (rkLogOn()) {
             NSMutableString *w = [NSMutableString string];
-            for (NSDictionary *t in moveTiles) {
-                NSDictionary *pp = posOf[t[@"id"]];
-                int c = [t[@"c"] intValue];
-                [w appendFormat:@"%s%@#%@@%@(%@,%@) ", (c>=0&&c<4)?CC[c]:"?", t[@"n"],
-                 t[@"id"], pp[@"loc"], pp[@"gx"], pp[@"gy"]];
+            for (int k = 0; k < mv.len; k++) {
+                int ti = base + k, c = planFace[2 * ti];
+                const RKLiveTile *pp = rkLiveById(L, planIds[ti]);
+                if (pp) [w appendFormat:@"%s%d#%d@%d(%d,%d) ", (c>=0&&c<4)?CC[c]:"?",
+                         planFace[2 * ti + 1], planIds[ti], pp->loc, pp->gx, pp->gy];
+                else    [w appendFormat:@"%s%d#%d@(null)((null),(null)) ", (c>=0&&c<4)?CC[c]:"?",
+                         planFace[2 * ti + 1], planIds[ti]];
             }
             RKLOG(@"[exec] core=[i=%d len=%d row=%d x=%d..%d] n=%d move[%@] -> (%d,%d) attach=%d",
-                  coreI, coreLen, coreRow, coreL, coreR, n, w, tx, ty, attach);
+                  mv.coreI, mv.coreLen, mv.coreRow, mv.coreL, mv.coreR, mv.n, w, mv.tx, mv.ty, mv.attach);
         }
-        // Stall watch: if the exact same move keeps being issued, dump the plan
-        // so we can see whether two sets are fighting over a duplicate value (the
-        // solver names tiles by colour+number; rkTake picks a copy greedily).
-        NSString *sig = [NSString stringWithFormat:@"%d,%d,%d,%@",
-                         tx, ty, attach, [moveTiles valueForKeyPath:@"@unionOfObjects.id"]];
-        int rep = [cur[@"sig"] isEqual:sig] ? [cur[@"sigN"] intValue] + 1 : 0;
-        cur[@"sig"] = sig; cur[@"sigN"] = @(rep);
-        if (rep == 6) {
-            RKLOG(@"[STALL] move repeated; remaining %lu sets:", (unsigned long)sq.count);
-            static const char *DC[4] = { "K", "Bl", "R", "Y" };
-            for (NSDictionary *ps in sq) {
+        // Stall watch: if the exact same move keeps being issued (mv.rep counts
+        // the repeats, kept by rkAutoStep whether or not logging is on), dump the
+        // plan so we can see whether two sets are fighting over a duplicate value
+        // (the solver names tiles by colour+number; rkTake picks a copy greedily).
+        if (mv.rep == 6 && rkLogOn()) {
+            RKLOG(@"[STALL] move repeated; remaining %lu sets:", (unsigned long)plan->qcount);
+            for (int q = 0; q < plan->qcount; q++) {
+                const RKPlanSet *ps = &planSets[plan->queue[q]];
                 NSMutableString *ln = [NSMutableString string];
-                for (NSDictionary *t in ps[@"tiles"]) {
-                    NSDictionary *pp = posOf[t[@"id"]];
-                    int c = [t[@"c"] intValue];
-                    [ln appendFormat:@"%s%@#%@@%@(%@,%@) ", (c>=0&&c<4)?DC[c]:"?", t[@"n"],
-                     t[@"id"], pp[@"loc"], pp ? pp[@"gx"] : @"-", pp ? pp[@"gy"] : @"-"];
+                for (int k = 0; k < ps->n; k++) {
+                    int ti = ps->off + k, c = planFace[2 * ti];
+                    const RKLiveTile *pp = rkLiveById(L, planIds[ti]);
+                    if (pp) [ln appendFormat:@"%s%d#%d@%d(%d,%d) ", (c>=0&&c<4)?CC[c]:"?",
+                             planFace[2 * ti + 1], planIds[ti], pp->loc, pp->gx, pp->gy];
+                    else    [ln appendFormat:@"%s%d#%d@(null)(-,-) ", (c>=0&&c<4)?CC[c]:"?",
+                             planFace[2 * ti + 1], planIds[ti]];
                 }
                 RKLOG(@"[STALL]   set[%@]", ln);
             }
         }
-        void *md = rkBuildMove(moveTiles, tx, ty, attach);
+        void *md = rkBuildMove(planIds + base, planCards + base, mv.len, mv.tx, mv.ty, mv.attach);
         BOOL fired = md ? rkApplyMove(md) : NO;
         if (fired) { done++; idle = 0; } else idle++;
         rkSyncVisuals();          // model moved; drag the 3D tiles to match
         [RKOverlay toast:[NSString stringWithFormat:@"배치 중 %d수 %.1f초 — 세트 %lu개 남음",
-                          done, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)sq.count]];
-        break;                    // one move per pacing interval
-        }
+                          done, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount]];
     }];
 }
 + (void)ensure {
