@@ -2675,12 +2675,12 @@ static void rkForceMyTurn(void) {
     // Find my seat: get my client, read its Seat field
     void *myClient = rkMyClient();
     if (!myClient) { RKLOG(@"[rig] can't find my client for seat"); return; }
-    // Seat field on the client
+    // Seat field on the client (defined on BaseGameClient, parent of RmkbGameClient)
     static size_t sClientSeat = 0; static BOOL sClientResolved = NO;
     if (!sClientResolved) {
-        void *ccls = f_object_get_class(myClient);
         const RKFieldSpec cfs[] = { {"Seat", &sClientSeat}, {NULL, NULL} };
-        rkResolveFields(ccls, cfs);
+        for (void *k = f_object_get_class(myClient); k && !sClientSeat; k = rkParent(k))
+            rkResolveFields(k, cfs);
         sClientResolved = YES;
         RKLOG(@"[rig] client Seat@0x%zx", sClientSeat);
     }
@@ -2729,6 +2729,22 @@ static void rkRigMyHand(void) {
     }
     gRigApplied = YES;
     RKLOG(@"[rig] rewrote %d/14 rack cards to perfect hand", wrote);
+
+    // Rebuild tile visuals so the screen shows the rigged values.
+    // PrepareTileObjects re-reads CardData and updates textures/materials.
+    if (gView && f_class_from_name && f_class_get_method_from_name && f_runtime_invoke) {
+        static void *sPrep = NULL; static BOOL sPrepTried = NO;
+        if (!sPrepTried) {
+            void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
+            if (vcls) sPrep = f_class_get_method_from_name(vcls, "PrepareTileObjects", 0);
+            sPrepTried = YES;
+        }
+        if (sPrep) {
+            void *exc = NULL;
+            f_runtime_invoke(sPrep, gView, NULL, &exc);
+            RKLOG(@"[rig] PrepareTileObjects -> %s", exc ? "exception" : "ok");
+        }
+    }
 }
 
 static void rkLoadAutoTick(void) {
@@ -3430,7 +3446,8 @@ static int rkMyRackCount(NSArray *tiles) {
         RKMove mv;
         int stepped = 0;
         if (!over && plan->qcount) {
-            stepped = rkAutoStep(L, plan, gRobotMode ? 1 : 0, &idle, &mv);
+            int robot = (gRobotMode && !gRigApplied) ? 1 : 0;
+            stepped = rkAutoStep(L, plan, robot, &idle, &mv);
             if (rkLogOn()) {
                 int ne = MIN(plan->evN, (int)RK_EV_CAP);
                 for (int e = 0; e < ne; e++) {
