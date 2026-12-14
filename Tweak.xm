@@ -1735,12 +1735,32 @@ static int rkResultPoints(const RKResult *r) {
     return p;
 }
 
+// Jokers anywhere in the result's sets (board and rack alike).
+static int rkJokersInSets(const RKResult *r) {
+    int j = 0;
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++)
+        for (int q = 0; q < r->sets[s].n && q < NNUM; q++) j += r->sets[s].t[q].joker ? 1 : 0;
+    return j;
+}
+
+// Rack tiles the result puts down, jokers included: rk_solve_ex's `placed` counts
+// numbered rack tiles only, and rack jokers used = jokers in sets - board jokers.
+// -1 when the result is infeasible.
+static int rkRackTilesPlaced(const RKResult *r, int boardJokers) {
+    if (r->placed < 0) return -1;
+    int rj = rkJokersInSets(r) - boardJokers;
+    return r->placed + (rj > 0 ? rj : 0);
+}
+
 enum { RK_TURN_DRAW = 0, RK_TURN_PLAY = 1 };
-// placed: rack tiles the solver puts down (rk_solve_ex's value, <= 0 = nothing).
-// Before the first meld the glue solves the rack alone (no board access), and the
-// play has to reach minMeld points; otherwise the turn is a draw.
-static int rkTurnChoice(int placed, int firstMeldPending, int meldPoints, int minMeld) {
-    if (placed <= 0) return RK_TURN_DRAW;
+// AUTO plays only a turn that empties the rack (goes out); anything less is a
+// draw. rackPlaced: rack tiles the solver puts down, jokers included
+// (rkRackTilesPlaced); rackTotal: tiles on my rack. Before the first meld the glue
+// solves the rack alone (no board access), so going out then also has to reach
+// minMeld points.
+static int rkTurnChoice(int rackPlaced, int rackTotal, int firstMeldPending, int meldPoints,
+                        int minMeld) {
+    if (rackTotal <= 0 || rackPlaced != rackTotal) return RK_TURN_DRAW;
     if (firstMeldPending && meldPoints < minMeld) return RK_TURN_DRAW;
     return RK_TURN_PLAY;
 }
@@ -2712,8 +2732,9 @@ static int rkMyRackCount(NSArray *tiles) {
 }
 
 // AUTO is a mode now: while it is on, every one of my turns is played by itself
-// (rkTurnPoll decides when). On my turn it solves; if anything can go down it is
-// placed (placeTiles) and the turn confirmed, otherwise a tile is drawn. Nothing
+// (rkTurnPoll decides when). On my turn it solves; if every rack tile can go down
+// (going out) it is placed (placeTiles) and the turn confirmed, otherwise a tile
+// is drawn. Nothing
 // happens on other players' turns, or when whose turn it is cannot be read.
 + (void)autoTap {
     if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
@@ -2825,15 +2846,23 @@ static int rkMyRackCount(NSArray *tiles) {
         rkTurnGiveUp(&gTurn);
         return;
     }
-    int placed = st == RK_SOLVE_OK ? res->placed : 0;
+    // Play only when every tile on my rack goes down this turn; otherwise draw.
+    int boardJokers = 0;
+    for (NSDictionary *t in solveTiles)
+        if ([t[@"loc"] intValue] == 2 && [t[@"j"] boolValue]) boardJokers++;
+    int rackTotal = rkMyRackCount(tiles);
+    int placed = st == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : 0;
     int points = rkResultPoints(res);
-    int choice = rkTurnChoice(placed, pending, points, RK_MIN_FIRST_MELD);
-    RKLOG(@"[turn] decide: firstMeld=%d placed=%d points=%d -> %s", fm, placed, points,
-          choice == RK_TURN_PLAY ? "play" : "draw");
+    int choice = rkTurnChoice(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD);
+    RKLOG(@"[turn] decide: firstMeld=%d placed=%d/%d points=%d -> %s", fm, placed, rackTotal,
+          points, choice == RK_TURN_PLAY ? "play (all tiles)" : "draw");
     if (choice == RK_TURN_DRAW) {
-        if (placed > 0 && pending)
+        if (placed > 0 && placed == rackTotal && pending)
             [self toast:[NSString stringWithFormat:@"AUTO: 첫 등록 %d점 < 30 — 한 장 뽑음", points]];
-        [self sendEndOfTurn:2 alternate:NO rack:rkMyRackCount(tiles)];
+        else if (placed > 0)
+            [self toast:[NSString stringWithFormat:@"AUTO: 다 낼 수 없음 (%d/%d장) — 한 장 뽑음",
+                         placed, rackTotal]];
+        [self sendEndOfTurn:2 alternate:NO rack:rackTotal];
         return;
     }
     if ([self placeTiles:tiles solveTiles:solveTiles res:res rec:rec count:nRec]) {
@@ -2860,7 +2889,7 @@ static int rkMyRackCount(NSArray *tiles) {
     }
     rkSyncVisuals();
     rkTurnEndSent(&gTurn, CFAbsoluteTimeGetCurrent(), kTurnEndTimeout);
-    [self toast:kind == 2 ? @"AUTO: 낼 게 없음 — 한 장 뽑는 중" : @"AUTO: 배치 끝 — 확정 중"];
+    [self toast:kind == 2 ? @"AUTO: 한 번에 다 낼 수 없음 — 한 장 뽑는 중" : @"AUTO: 배치 끝 — 확정 중"];
 }
 
 // A placement run ended. clean: every set was completed and none abandoned.

@@ -20,11 +20,11 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   game stays playable underneath). It re-solves twice a second, so the rings
   follow the hand and board as they change.
 - **⚙︎ AUTO** — an on/off mode that plays each of **your** turns: when your turn
-  starts it solves, plays the solution through the game's own move pipeline
-  (including board-to-board rearrangement, re-reading the live board each tick)
-  and confirms the turn; when nothing can be played it draws a tile instead.
-  Before your first meld it only uses your own tiles and needs 30 points, else it
-  draws. It does nothing on other players' turns, or while it cannot tell whose
+  starts it solves, and only if **every tile on your rack** (jokers included) can
+  go down this turn does it play the solution through the game's own move
+  pipeline (including board-to-board rearrangement, re-reading the live board
+  each tick) and confirm the turn. Otherwise it draws a tile. Before your first
+  meld it only uses your own tiles and also needs 30 points, else it draws. It does nothing on other players' turns, or while it cannot tell whose
   turn it is. If a set could not be finished it does not confirm — the turn is
   left to you. Tap again to switch it off. **Hold** AUTO to set the pace,
   0.1–1.0 s per tile — it applies mid-run and is remembered.
@@ -68,8 +68,8 @@ or **⚙︎ AUTO** to have it played — tap it again to stop.
 
 - Objective is *max tiles placed*. The 👁 overlay does not enforce the 30-point
   initial-meld rule, so before your first meld it may assume board access you don't
-  have yet; AUTO does (rack-only solve, 30 points), but it maximises tiles, not
-  points, so a rack that could reach 30 a different way may still draw.
+  have yet; AUTO does (rack-only solve, 30 points). Going out uses every rack
+  tile, so the tile-maximising solve finds it whenever it exists.
 - AUTO's turn detection, first-meld flag and end-of-turn moves are found by name
   at runtime (see the turn glue in `Tweak.xm`). With `Documents/rk_capture` present
   the picks are written to `rk_recon.log` as `[turn]` lines.
