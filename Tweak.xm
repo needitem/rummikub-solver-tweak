@@ -2605,6 +2605,52 @@ static const RKRigTile kRigHand[14] = {
     {3,9},{3,10},{3,11},{3,12},
 };
 
+// Try to become MasterClient so our rigged card data is authoritative.
+// PhotonNetwork.SetMasterClient(PhotonNetwork.LocalPlayer).
+// In PUN2 any client may call it; the Photon server decides.
+static BOOL rkBecomeMaster(void) {
+    if (!gAsmImg || !f_class_from_name || !f_class_get_method_from_name || !f_runtime_invoke) return NO;
+    static void *sNet = NULL, *sGetLocal = NULL, *sSetMC = NULL, *sIsMC = NULL;
+    if (!sNet) {
+        // PhotonNetwork lives in Photon.Pun namespace (PUN2) or just "" — try both
+        sNet = f_class_from_name(gAsmImg, "Photon.Pun", "PhotonNetwork");
+        if (!sNet) sNet = f_class_from_name(gAsmImg, "", "PhotonNetwork");
+        if (!sNet) {
+            // Scan all images
+            void *dom = f_domain_get(); if (!dom) return NO;
+            size_t n = 0; void **as = f_domain_get_assemblies(dom, &n);
+            for (size_t i = 0; i < n && !sNet; i++) {
+                const void *im = f_assembly_get_image(as[i]);
+                if (!im) continue;
+                sNet = f_class_from_name(im, "Photon.Pun", "PhotonNetwork");
+                if (!sNet) sNet = f_class_from_name(im, "", "PhotonNetwork");
+            }
+        }
+        if (!sNet) { RKLOG(@"[rig] PhotonNetwork class not found"); return NO; }
+    }
+    if (!sGetLocal) sGetLocal = f_class_get_method_from_name(sNet, "get_LocalPlayer", 0);
+    if (!sSetMC)    sSetMC    = f_class_get_method_from_name(sNet, "SetMasterClient", 1);
+    if (!sIsMC)     sIsMC     = f_class_get_method_from_name(sNet, "get_IsMasterClient", 0);
+    if (!sIsMC || !sGetLocal) { RKLOG(@"[rig] missing PhotonNetwork methods"); return NO; }
+
+    // Already master?
+    void *exc = NULL;
+    void *mcBox = f_runtime_invoke(sIsMC, NULL, NULL, &exc);
+    if (mcBox && *(bool *)((char *)mcBox + 0x10)) return YES;
+
+    if (!sSetMC) { RKLOG(@"[rig] SetMasterClient not found"); return NO; }
+    void *local = f_runtime_invoke(sGetLocal, NULL, NULL, &exc);
+    if (!local) { RKLOG(@"[rig] LocalPlayer is null"); return NO; }
+    void *args[1] = { local };
+    f_runtime_invoke(sSetMC, NULL, args, &exc);
+    if (exc) { RKLOG(@"[rig] SetMasterClient threw"); return NO; }
+    // Re-check
+    mcBox = f_runtime_invoke(sIsMC, NULL, NULL, &exc);
+    BOOL ok = mcBox && *(bool *)((char *)mcBox + 0x10);
+    RKLOG(@"[rig] SetMasterClient -> %s", ok ? "YES" : "pending (server decides)");
+    return ok;
+}
+
 static void rkRigMyHand(void) {
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved) return;
     if (!gView) gView = rkFindObject(gAsmImg, "", "RmkbGameView3D");
@@ -2615,6 +2661,7 @@ static void rkRigMyHand(void) {
     void **elems = (void**)((char*)arr + 0x20);
 
     if (!gMyID) { RKLOG(@"[rig] no myID yet"); return; }
+    rkBecomeMaster();
 
     NSMutableArray *myCards = [NSMutableArray array];
     for (size_t i = 0; i < cnt; i++) {
