@@ -243,14 +243,34 @@ static void tryGrabUnityHandle(void) {
 //   0xa0 Cards            : Card[]           (all 106 tiles)
 //   0xb0 BoardCards       : List<Card>
 //   0xc0 CardsByPlayerID  : Dictionary<string,List<Card>>
-// Card:  0x10 OwnerPlayerID:String  0x1c Location:enum(0 Stack,1 Player,2 Board)  0x38 Value:CardValue*
-// CardValue: 0x10 Color:int  0x14 NumericValue:int  0x18 IsJoker:bool
+// Card / CardValue / TileContainer / RmkbGameView3D / RmkbMovesData field
+// offsets are resolved at runtime (OFF struct) — no hardcoded values.
 
 // The live RmkbGameView3D. Found with Unity's own FindObjectsOfTypeAll (see
 // rkFindObject / rkGatherTiles) rather than captured by a hook, and it carries
 // everything that used to be read out of RmkbGameData: the board rectangle, the
 // tile containers, and the move event we fire.
 static void *gView = NULL;
+
+// IL2CPP field offsets, resolved at runtime via il2cpp_field_get_offset so the
+// tweak survives game updates that change the managed class layout.
+static struct {
+    bool resolved;
+    size_t card_OwnerPlayerID, card_CardID, card_Location;
+    size_t card_PositionX, card_PositionY;
+    size_t card_MoveType, card_Value;
+    size_t cv_Color, cv_NumericValue, cv_IsJoker;
+    size_t tc_CardData, tc_CachedTransform, tc_CurrentTargetPosition;
+    size_t tc_IsFaceUp;
+    size_t tc_CurrentPositionX, tc_CurrentPositionY;
+    size_t tc_CurrentLocation;
+    size_t gv_Tiles;
+    size_t gv_boardGridWidth, gv_boardGridHeight;
+    size_t gv_boardGridXOffset, gv_boardGridYOffset;
+    size_t md_TargetLocation, md_TargetPositionX, md_TargetPositionY;
+    size_t md_PreferredCardToAttatchTo;
+    size_t md_MovedCards;
+} OFF;
 
 // Capture the RmkbMovesData of every move the game validates, so a manual drag
 // shows the exact payload a legal board->board rearrangement carries (tagged MAN)
@@ -574,6 +594,7 @@ static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, R
 // points. Must run on the Unity/main thread.
 // Resolve il2cpp + locate the images we need, on demand (safe on the main thread
 // once the game is running). Removes any dependency on the capture thread.
+static BOOL resolveOffsets(void);  // defined below
 static BOOL ensureImages(void) {
     if (gAsmImg && gCoreImg) return YES;
     tryGrabUnityHandle();
@@ -588,7 +609,69 @@ static BOOL ensureImages(void) {
         if (!gAsmImg  && strcmp(nm, "Assembly-CSharp.dll") == 0) gAsmImg = im;
         if (!gCoreImg && strcmp(nm, "UnityEngine.CoreModule.dll") == 0) gCoreImg = im;
     }
-    return gAsmImg && gCoreImg;
+    if (!(gAsmImg && gCoreImg)) return NO;
+    resolveOffsets();
+    return YES;
+}
+
+static BOOL resolveOffsets(void) {
+    if (OFF.resolved) return YES;
+    if (!gAsmImg || !f_class_from_name || !f_class_get_fields ||
+        !f_field_get_name || !f_field_get_offset) return NO;
+
+    struct { const char *cls; const char *ns;
+             struct { const char *name; size_t *dst; } fields[12]; } specs[] = {
+        { "Card", "", {
+            {"OwnerPlayerID", &OFF.card_OwnerPlayerID}, {"CardID", &OFF.card_CardID},
+            {"Location", &OFF.card_Location}, {"PositionX", &OFF.card_PositionX},
+            {"PositionY", &OFF.card_PositionY}, {"MoveType", &OFF.card_MoveType},
+            {"Value", &OFF.card_Value}, {NULL,NULL} }},
+        { "CardValue", "", {
+            {"Color", &OFF.cv_Color}, {"NumericValue", &OFF.cv_NumericValue},
+            {"IsJoker", &OFF.cv_IsJoker}, {NULL,NULL} }},
+        { "TileContainer", "", {
+            {"CardData", &OFF.tc_CardData}, {"CachedTransform", &OFF.tc_CachedTransform},
+            {"CurrentTargetPosition", &OFF.tc_CurrentTargetPosition},
+            {"IsFaceUp", &OFF.tc_IsFaceUp},
+            {"CurrentPositionX", &OFF.tc_CurrentPositionX},
+            {"CurrentPositionY", &OFF.tc_CurrentPositionY},
+            {"CurrentLocation", &OFF.tc_CurrentLocation}, {NULL,NULL} }},
+        { "RmkbGameView3D", "", {
+            {"Tiles", &OFF.gv_Tiles},
+            {"_boardGridWidth", &OFF.gv_boardGridWidth},
+            {"_boardGridHeight", &OFF.gv_boardGridHeight},
+            {"_boardGridXOffset", &OFF.gv_boardGridXOffset},
+            {"_boardGridYOffset", &OFF.gv_boardGridYOffset}, {NULL,NULL} }},
+        { "RmkbMovesData", "", {
+            {"TargetLocation", &OFF.md_TargetLocation},
+            {"TargetPositionX", &OFF.md_TargetPositionX},
+            {"TargetPositionY", &OFF.md_TargetPositionY},
+            {"PreferredCardToAttatchTo", &OFF.md_PreferredCardToAttatchTo},
+            {"MovedCards", &OFF.md_MovedCards}, {NULL,NULL} }},
+    };
+
+    int total = 0, found = 0;
+    for (int s = 0; s < 5; s++) {
+        void *cls = f_class_from_name(gAsmImg, specs[s].ns, specs[s].cls);
+        if (!cls) continue;
+        void *iter = NULL, *field;
+        while ((field = f_class_get_fields(cls, &iter))) {
+            const char *fn = f_field_get_name(field);
+            if (!fn) continue;
+            int flags = f_field_get_flags ? f_field_get_flags(field) : 0;
+            if (flags & 0x10) continue;
+            for (int j = 0; specs[s].fields[j].name; j++) {
+                if (strcmp(fn, specs[s].fields[j].name) == 0) {
+                    *specs[s].fields[j].dst = f_field_get_offset(field);
+                    found++;
+                    break;
+                }
+            }
+        }
+        for (int j = 0; specs[s].fields[j].name; j++) total++;
+    }
+    OFF.resolved = (found == total);
+    return OFF.resolved;
 }
 
 // The capture hooks used to be installed only from the background recon thread,
@@ -609,9 +692,7 @@ static void ensureHooksMainThread(void) {
 // A move is: card IDs + destination. Build the same RmkbMovesData a real drag
 // produces and hand it to the game's own validator, so legality, turn state and
 // animation all stay the game's business.
-//   RmkbMovesData: 0x10 TypeOfMove, 0x14 MoveMakingSeat, 0x18 MoveDetails,
-//   0x1c TargetLocation, 0x20 TargetX, 0x24 TargetY, 0x28 PreferredCardToAttatchTo,
-//   0x2c isAIMove, 0x30 MovedCards:List<int>
+// RmkbMovesData field offsets resolved at runtime (OFF.md_*).
 // Enums: MoveType.PlayerAction=0; RmkbMoveDetails.MoveTiles=0; CardLocation Board=2.
 // Build one move carrying a whole set. MovedCards is a List<int> precisely
 // because a move is meant to relocate several tiles at once; issuing one move
@@ -620,9 +701,9 @@ static void ensureHooksMainThread(void) {
 // space far from other tiles.
 // Build the move exactly the way OnMouseUp does (decompiled):
 //   md = new RmkbMovesData()            // ctor only
-//   md.TargetLocation = 2               // 0x1c
-//   md.TargetPositionX/Y = cell         // 0x20 / 0x24, written as one 8-byte pair
-//   for each card: MovedCards.Add(id) and card.MoveType = 2   // Card 0x34
+//   md.TargetLocation = 2               // OFF.md_TargetLocation
+//   md.TargetPositionX/Y = cell         // OFF.md_TargetPositionX/Y
+//   for each card: MovedCards.Add(id) and card.MoveType = 2   // OFF.card_MoveType
 // It never touches TypeOfMove, MoveMakingSeat, MoveDetails or
 // PreferredCardToAttatchTo — earlier builds filled those in by guesswork, and the
 // per-card MoveType write was missing entirely, which is the step the game does
@@ -663,6 +744,7 @@ static BOOL rkApplyMove(void *md);      // defined below
 static void *rkBuildMove(const int *ids, void *const *cards, int count,
                          int targetX, int targetY, int attachTo) {
     if (!ids || !cards || count <= 0) return NULL;
+    if (!OFF.resolved) return NULL;
     if (!f_object_new || !f_object_get_class || !f_class_from_name ||
         !f_class_get_method_from_name || !f_runtime_invoke) return NULL;
     // Class and method pointers live as long as the process; cache them once
@@ -678,7 +760,7 @@ static void *rkBuildMove(const int *ids, void *const *cards, int count,
     if (!md) { return NULL; }
     if (sCtor) { void *exc = NULL; f_runtime_invoke(sCtor, md, NULL, &exc);
                  if (exc) { return NULL; } }
-    void *lst = *(void**)((char*)md + 0x30);
+    void *lst = *(void**)((char*)md + OFF.md_MovedCards);
     if (!lst) { return NULL; }
     void *lcls = f_object_get_class(lst);
     if (!lcls) { return NULL; }
@@ -693,18 +775,18 @@ static void *rkBuildMove(const int *ids, void *const *cards, int count,
         f_runtime_invoke(sAdd, lst, args, &exc);
         if (exc) { return NULL; }
         void *card = cards[k];
-        if (card) *(int*)((char*)card + 0x34) = 2;      // Card.MoveType, as the game sets
+        if (card) *(int*)((char*)card + OFF.card_MoveType) = 2;
     }
-    *(int*)((char*)md + 0x1c) = 2;                       // TargetLocation = Board
-    *(int*)((char*)md + 0x20) = targetX;
-    *(int*)((char*)md + 0x24) = targetY;
+    *(int*)((char*)md + OFF.md_TargetLocation) = 2;
+    *(int*)((char*)md + OFF.md_TargetPositionX) = targetX;
+    *(int*)((char*)md + OFF.md_TargetPositionY) = targetY;
     // PreferredCardToAttatchTo is -1 for "none" — captured from real drags, which
     // always carry -1 (typ=0 seat=0 det=0 loc=2 x=.. y=.. attach=-1 cards=[id]).
     // Card ids start at 0, so the old "leave it at 0 / pass the anchor id" both
     // named a real card to attach to and sent the tile somewhere else; that, not
     // board legality, is why every board->board move came back refused.
     (void)attachTo;
-    *(int*)((char*)md + 0x28) = -1;
+    *(int*)((char*)md + OFF.md_PreferredCardToAttatchTo) = -1;
     return md;
 }
 
@@ -753,6 +835,7 @@ static BOOL rkApplyMove(void *md) {
 // anything — a wrong convention would fling every tile to a bogus spot.
 static void rkSyncVisuals(void) {
     if (!gView || !ensureImages()) return;
+    if (!OFF.resolved) return;
     if (!f_class_from_name || !f_class_get_method_from_name || !f_runtime_invoke) return;
     // Method pointers are stable for the process; resolve once, never cache NULL.
     static void *sWorld = NULL, *sGetPos = NULL, *sSetPos = NULL;
@@ -770,10 +853,10 @@ static void rkSyncVisuals(void) {
     // Board origin, from the view's own _boardGridXOffset/_boardGridYOffset (the
     // same pair rkBoardBounds reads). 100,100 is the observed default and only a
     // guard for a view that has not laid the board out yet.
-    int bOrgX = *(int*)((char*)gView + 0x18c);
-    int bOrgY = *(int*)((char*)gView + 0x190);
+    int bOrgX = *(int*)((char*)gView + OFF.gv_boardGridXOffset);
+    int bOrgY = *(int*)((char*)gView + OFF.gv_boardGridYOffset);
     if (bOrgX <= 0 || bOrgY <= 0) { bOrgX = 100; bOrgY = 100; }
-    void *arr = *(void**)((char*)gView + 0x140);          // Tiles : TileContainer[]
+    void *arr = *(void**)((char*)gView + OFF.gv_Tiles);
     size_t cnt = (arr && f_array_length) ? f_array_length(arr) : 0;
     if (!cnt) { return; }
     void **elems = (void**)((char*)arr + 0x20);
@@ -795,14 +878,9 @@ static void rkSyncVisuals(void) {
     for (size_t pass = 0; pass < 2; pass++) { // pass 0 = calibrate, 1 = apply
         for (size_t i = 0; i < cnt; i++) {
             void *tc = elems[i]; if (!tc) continue;
-            void *transform = *(void**)((char*)tc + 0x48); if (!transform) continue;
-            // Drive this from the Card (the model), not the container's
-            // CurrentPosition: applying a move updates the card, while the
-            // container's copy is only refreshed by the view's own arrange pass,
-            // which never runs here. Reading the container made every tile look
-            // "already in place" and repositioned nothing.
-            void *card = *(void**)((char*)tc + 0x40); if (!card) continue;
-            if (*(int*)((char*)card + 0x1c) != 2) continue;   // Card.Location != Board
+            void *transform = *(void**)((char*)tc + OFF.tc_CachedTransform); if (!transform) continue;
+            void *card = *(void**)((char*)tc + OFF.tc_CardData); if (!card) continue;
+            if (*(int*)((char*)card + OFF.card_Location) != 2) continue;
             void *exc = NULL;
             float w[3], p[3];
             if (pass == 1 && i < kSyncMemo && memoOK[i]) {
@@ -811,8 +889,8 @@ static void rkSyncVisuals(void) {
                 // Board-origin-relative, measured: for cell(101,103) the tile sits at
                 // world (-4.61,-0.14) and GetBoardWorldPosition(1,3) returns exactly
                 // that, while passing the absolute cell returns (100.39,-160.14).
-                float gx = (float)(*(int*)((char*)card + 0x20) - bOrgX);
-                float gy = (float)(*(int*)((char*)card + 0x24) - bOrgY);
+                float gx = (float)(*(int*)((char*)card + OFF.card_PositionX) - bOrgX);
+                float gy = (float)(*(int*)((char*)card + OFF.card_PositionY) - bOrgY);
                 void *wargs[2] = { &gx, &gy };
                 void *wbox = f_runtime_invoke(mWorld, gView, wargs, &exc);
                 if (exc || !wbox) continue;
@@ -838,14 +916,13 @@ static void rkSyncVisuals(void) {
             float wpos[3] = { w[0], w[1], w[2] };
             void *sargs[1] = { wpos };
             f_runtime_invoke(mSetPos, transform, sargs, &exc);
-            *(float*)((char*)tc + 0x50) = w[0];             // CurrentTargetPosition, so the
-            *(float*)((char*)tc + 0x54) = w[1];             // tween does not drag it back
-            *(float*)((char*)tc + 0x58) = w[2];
-            // Keep the container's own bookkeeping in step with the card, so the
-            // "did this move land?" check (which reads these) can settle.
-            *(int*)((char*)tc + 0x6c) = *(int*)((char*)card + 0x20);
-            *(int*)((char*)tc + 0x70) = *(int*)((char*)card + 0x24);
-            *(int*)((char*)tc + 0x80) = *(int*)((char*)card + 0x1c);
+            *(float*)((char*)tc + OFF.tc_CurrentTargetPosition) = w[0];
+            *(float*)((char*)tc + OFF.tc_CurrentTargetPosition + 4) = w[1];
+            if (OFF.tc_IsFaceUp - OFF.tc_CurrentTargetPosition >= 12)
+                *(float*)((char*)tc + OFF.tc_CurrentTargetPosition + 8) = w[2];
+            *(int*)((char*)tc + OFF.tc_CurrentPositionX) = *(int*)((char*)card + OFF.card_PositionX);
+            *(int*)((char*)tc + OFF.tc_CurrentPositionY) = *(int*)((char*)card + OFF.card_PositionY);
+            *(int*)((char*)tc + OFF.tc_CurrentLocation) = *(int*)((char*)card + OFF.card_Location);
             if (!exc) moved++;
         }
         // Calibration is redone on every call on purpose, even after it has
@@ -899,10 +976,8 @@ static void *rkFindObject(const void *img, const char *ns, const char *name) {
 // the manipulator's own grid fields (0x60 _gridWidth, 0x64 _gridHeight,
 // 0x68 _boardStartX, 0x6c _boardStartY), and fall back to the extents of the
 // tiles we can already see.
-// The playable rectangle, read straight off RmkbGameView3D. Offsets came from
-// enumerating the view class at runtime:
-//   _boardGridWidth @0x184   _boardGridHeight  @0x188
-//   _boardGridXOffset @0x18c _boardGridYOffset @0x190
+// The playable rectangle, read straight off RmkbGameView3D. Field offsets
+// resolved at runtime (OFF.gv_*).
 //
 // This replaces reading RmkbGameData, which only ever arrived through an inline
 // hook on SetRackPositionsFromLocalData. The view is better on both counts: it is
@@ -921,9 +996,11 @@ static void *rkFindObject(const void *img, const char *ns, const char *name) {
 // refused the lot. Better to refuse to run than to aim at nothing.
 static BOOL rkBoardBounds(NSArray *tiles, int *x0, int *w, int *y0, int *h) {
     (void)tiles;
-    if (!gView) return NO;
-    int gw = *(int*)((char*)gView + 0x184), gh = *(int*)((char*)gView + 0x188);
-    int sx = *(int*)((char*)gView + 0x18c), sy = *(int*)((char*)gView + 0x190);
+    if (!gView || !OFF.resolved) return NO;
+    int gw = *(int*)((char*)gView + OFF.gv_boardGridWidth);
+    int gh = *(int*)((char*)gView + OFF.gv_boardGridHeight);
+    int sx = *(int*)((char*)gView + OFF.gv_boardGridXOffset);
+    int sy = *(int*)((char*)gView + OFF.gv_boardGridYOffset);
     if (gw <= 0 || gh <= 0 || gw >= 64 || gh >= 64) return NO;
     *x0 = sx; *w = gw; *y0 = sy; *h = gh;
     return YES;
@@ -1216,8 +1293,8 @@ static int rkReadLiveTiles(void *view, RKLiveTile **out) {
     static RKLiveTile *buf = NULL;
     static size_t cap = 0;
     *out = buf;
-    if (!view || !f_array_length) return 0;
-    void *arr = *(void**)((char*)view + 0x140);          // Tiles : TileContainer[]
+    if (!view || !f_array_length || !OFF.resolved) return 0;
+    void *arr = *(void**)((char*)view + OFF.gv_Tiles);
     if (!arr) return 0;
     size_t cnt = f_array_length(arr);
     if (cnt == 0 || cnt > (1u << 20)) return 0;          // 106 in practice
@@ -1231,15 +1308,15 @@ static int rkReadLiveTiles(void *view, RKLiveTile **out) {
     int n = 0;
     for (size_t i = 0; i < cnt; i++) {
         void *tc = elems[i]; if (!tc) continue;
-        void *transform = *(void**)((char*)tc + 0x48);
-        void *card = *(void**)((char*)tc + 0x40);
+        void *transform = *(void**)((char*)tc + OFF.tc_CachedTransform);
+        void *card = *(void**)((char*)tc + OFF.tc_CardData);
         if (!transform || !card) continue;
-        void *val = *(void**)((char*)card + 0x38); if (!val) continue;
+        void *val = *(void**)((char*)card + OFF.card_Value); if (!val) continue;
         RKLiveTile *t = &buf[n++];
-        t->id  = *(int*)((char*)card + 0x18);
-        t->loc = *(int*)((char*)card + 0x1c);
-        t->gx  = *(int*)((char*)card + 0x20);
-        t->gy  = *(int*)((char*)card + 0x24);
+        t->id  = *(int*)((char*)card + OFF.card_CardID);
+        t->loc = *(int*)((char*)card + OFF.card_Location);
+        t->gx  = *(int*)((char*)card + OFF.card_PositionX);
+        t->gy  = *(int*)((char*)card + OFF.card_PositionY);
     }
     return n;
 }
@@ -1248,7 +1325,7 @@ static int rkReadLiveTiles(void *view, RKLiveTile **out) {
 static RKLiveIndex gAutoIndex;
 
 static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) {
-    if (!ensureImages()) { return nil; }
+    if (!ensureImages() || !OFF.resolved) { return nil; }
     if (!f_runtime_invoke || !f_class_get_type || !f_type_get_object ||
         !f_class_from_name || !f_class_get_method_from_name) { return nil; }
     // Class/method pointers are stable for the process lifetime: resolve them
@@ -1279,7 +1356,7 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
     if (!varr || vn == 0) return nil;
     void *view = *(void**)((char*)varr + 0x20);
     gView = view;                                        // reused to fire move events
-    void *arr = *(void**)((char*)view + 0x140);          // Tiles : TileContainer[]
+    void *arr = *(void**)((char*)view + OFF.gv_Tiles);
     size_t cnt = (arr && f_array_length) ? f_array_length(arr) : 0;
     if (!arr || cnt == 0) return nil;
     void *cam = f_runtime_invoke(mMain, NULL, NULL, &exc);
@@ -1289,28 +1366,21 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
     void **elems = (void**)((char*)arr + 0x20);
     for (size_t i = 0; i < cnt; i++) {
         void *tcInst = elems[i]; if (!tcInst) continue;
-        void *transform = *(void**)((char*)tcInst + 0x48);
-        void *card = *(void**)((char*)tcInst + 0x40);
+        void *transform = *(void**)((char*)tcInst + OFF.tc_CachedTransform);
+        void *card = *(void**)((char*)tcInst + OFF.tc_CardData);
         if (!transform || !card) continue;
-        int loc = *(int*)((char*)card + 0x1c);
-        void *owner = *(void**)((char*)card + 0x10);
-        void *val = *(void**)((char*)card + 0x38); if (!val) continue;
-        int color = *(int*)((char*)val + 0x10);
-        int num = *(int*)((char*)val + 0x14) + 1;
-        bool joker = *(bool*)((char*)val + 0x18);
-        // Card layout (recon): 0x18 CardID, 0x20 PositionX, 0x24 PositionY. These
-        // are the grid coords a move targets, so read them here (same object we
-        // already touch) rather than hooking the move path.
-        int cardID = *(int*)((char*)card + 0x18);
-        int posX = *(int*)((char*)card + 0x20);
-        int posY = *(int*)((char*)card + 0x24);
-        // The Card the container points at does not necessarily get updated when a
-        // move is applied (the game works on its own copy), which made auto-place
-        // think a tile never arrived and re-issue the same move forever. The
-        // container's own CurrentPosition/CurrentLocation is what is on screen.
-        int curX = *(int*)((char*)tcInst + 0x6c);
-        int curY = *(int*)((char*)tcInst + 0x70);
-        int curLoc = *(int*)((char*)tcInst + 0x80);
+        int loc = *(int*)((char*)card + OFF.card_Location);
+        void *owner = *(void**)((char*)card + OFF.card_OwnerPlayerID);
+        void *val = *(void**)((char*)card + OFF.card_Value); if (!val) continue;
+        int color = *(int*)((char*)val + OFF.cv_Color);
+        int num = *(int*)((char*)val + OFF.cv_NumericValue) + 1;
+        bool joker = *(bool*)((char*)val + OFF.cv_IsJoker);
+        int cardID = *(int*)((char*)card + OFF.card_CardID);
+        int posX = *(int*)((char*)card + OFF.card_PositionX);
+        int posY = *(int*)((char*)card + OFF.card_PositionY);
+        int curX = *(int*)((char*)tcInst + OFF.tc_CurrentPositionX);
+        int curY = *(int*)((char*)tcInst + OFF.tc_CurrentPositionY);
+        int curLoc = *(int*)((char*)tcInst + OFF.tc_CurrentLocation);
         exc = NULL;
         void *posBox = f_runtime_invoke(mPos, transform, NULL, &exc); if (!posBox) continue;
         float *wp = (float*)((char*)posBox + 0x10);
@@ -1322,7 +1392,7 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         CGFloat x = sp[0] / scale;
         CGFloat y = winHpoints - sp[1] / scale;           // flip Unity y-up -> UIKit
         NSString *os = owner ? decodeString(owner) : @"";
-        BOOL faceUp = *(bool*)((char*)tcInst + 0x5c);     // TileContainer.IsFaceUp
+        BOOL faceUp = *(bool*)((char*)tcInst + OFF.tc_IsFaceUp);
         [out addObject:@{ @"c": @(color), @"n": @(num), @"j": @(joker),
                           @"loc": @(loc), @"owner": os, @"up": @(faceUp),
                           @"id": @(cardID), @"gx": @(posX), @"gy": @(posY),
