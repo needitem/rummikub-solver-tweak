@@ -96,6 +96,21 @@ int main(void) {
     rkTurnGiveUp(&t);
     for (int i = 0; i < 10; i++) CHECK(rkTurnPoll(&t, 1, 0, 81 + i) == RK_TA_NONE);
 
+    // picking the current player by name (names from BaseGameData on the device)
+    CHECK(rkCurNameScore("get_CurrentSeatClient") > 0);
+    CHECK(rkCurNameScore("CurrentSeat") > 0);
+    CHECK(rkCurNameScore("get_LowestSeatActiveClient") < 0);
+    CHECK(rkCurNameScore("get_ActiveGameClients") > 0);   // a list: dropped by its return type
+    CHECK(rkCurNameScore("CurrentTurnNum") < 0);
+    CHECK(rkCurNameScore("EndOfCurrentTurnServerTimeSec") < 0);
+    CHECK(rkCurNameScore("TurnOrder") < 0);
+    CHECK(rkCurNameScore("TurnTimeIndex") < 0);
+    CHECK(rkCurNameScore("get_PlayAgainPlayersCount") < 0);
+    CHECK(rkCurNameScore("get_QualifiedGameClients") < 0);
+    CHECK(rkCurNameScore("MasterID") < 0);
+    CHECK(rkCurNameScore(NULL) < 0);
+    CHECK(rkCurNameScore("get_CurrentSeatClient") > rkCurNameScore("get_ActiveGameClients"));
+
     printf(fails ? "%d check(s) failed\n" : "all turn-core checks passed\n", fails);
     return fails != 0;
 }

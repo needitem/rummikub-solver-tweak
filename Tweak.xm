@@ -1708,6 +1708,34 @@ static void rkTurnEndSent(RKTurn *t, double now, double timeout) {
     t->phase = RK_PH_ENDING; t->endTries++; t->deadline = now + timeout;
 }
 static void rkTurnGiveUp(RKTurn *t) { t->phase = RK_PH_DONE; }
+// How strongly a member name on the game data says "the player whose turn it
+// is now", for picking the current-player getter or field by name. -1 means
+// never: names that point at some other client (lowest/first/next seat...) or
+// at a counter. Measured on the device: BaseGameData has get_CurrentSeatClient(),
+// CurrentSeat and get_LowestSeatActiveClient(); only the first two are the turn.
+static int rkHasCI(const char *n, const char *k) {
+    if (!n || !k) return 0;
+    size_t kl = strlen(k);
+    for (; *n; n++) {
+        size_t i = 0;
+        while (i < kl && n[i] && (n[i] | 0x20) == (k[i] | 0x20)) i++;
+        if (i == kl) return 1;
+    }
+    return 0;
+}
+static int rkCurNameScore(const char *n) {
+    static const char *never[] = { "Lowest", "Highest", "First", "Last", "Next", "Prev",
+                                   "Count", "Num", "Time", "Round", "Start", "Order",
+                                   "Spectator", "Qualified", "PlayAgain", "Human", NULL };
+    if (!n) return -1;
+    for (int k = 0; never[k]; k++) if (rkHasCI(n, never[k])) return -1;
+    int s = 0;
+    if (rkHasCI(n, "Current")) s += 4;
+    if (rkHasCI(n, "Seat")) s += 2;
+    if (rkHasCI(n, "Turn")) s += 1;
+    if (rkHasCI(n, "Active")) s += 1;
+    return (rkHasCI(n, "Current") || rkHasCI(n, "Turn") || rkHasCI(n, "Active")) ? s : -1;
+}
 // RK_TURN_CORE_END
 
 // Lean live read for the AUTO tick: card id, location and grid cell of every
@@ -2136,46 +2164,46 @@ static int gCurHow = -1;               // -1 not worked out yet
 static const void *gCurMethod = NULL;
 static size_t gCurOff = 0;
 
-static BOOL rkTurnish(const char *n) {
-    return rkNameHas(n, "Current") || rkNameHas(n, "Turn") || rkNameHas(n, "Active");
-}
-
 static void rkResolveCurrent(void *gd) {
     gCurHow = RK_CUR_NONE;
     const char *picked = "none";
-    // a) a no-argument instance getter returning a client: get_CurrentClient()...
-    for (void *k = f_object_get_class(gd); k && gCurHow == RK_CUR_NONE && f_class_get_methods; k = rkParent(k)) {
+    int bestScore = 0;
+    // a) a no-argument instance getter returning a client, best name first:
+    //    get_CurrentSeatClient() beats get_LowestSeatActiveClient() (score -1).
+    for (void *k = f_object_get_class(gd); k && f_class_get_methods; k = rkParent(k)) {
         void *mi = NULL; const void *m;
         while ((m = f_class_get_methods(k, &mi))) {
             const char *mn = f_method_get_name ? f_method_get_name(m) : NULL;
-            if (!rkTurnish(mn) || !f_method_get_param_count || f_method_get_param_count(m) != 0) continue;
+            int sc = rkCurNameScore(mn);
+            if (sc <= bestScore || !f_method_get_param_count || f_method_get_param_count(m) != 0) continue;
             unsigned iflags = 0;
             if (f_method_get_flags && (f_method_get_flags(m, &iflags) & 0x10)) continue;   // static
             void *rc = f_method_get_return_type ? rkTypeClass(f_method_get_return_type(m)) : NULL;
             if (!rc || !rkDerives(rc, "BaseGameClient")) continue;
-            gCurHow = RK_CUR_METHOD; gCurMethod = m; picked = mn; break;
+            gCurHow = RK_CUR_METHOD; gCurMethod = m; picked = mn; bestScore = sc;
         }
     }
-    // b) a field: client object, then player-id string, then seat/index int
+    // b) else a field: client object, then player-id string, then seat/index int
     int bestRank = 0; size_t bestOff = 0; int bestHow = RK_CUR_NONE; const char *bestName = NULL;
     for (void *k = f_object_get_class(gd); k && gCurHow == RK_CUR_NONE; k = rkParent(k)) {
         void *iter = NULL, *f;
         while ((f = f_class_get_fields(k, &iter))) {
             if (f_field_get_flags(f) & 0x10) continue;
             const char *fn = f_field_get_name(f);
-            if (!rkTurnish(fn)) continue;
+            int sc = rkCurNameScore(fn);
+            if (sc <= 0) continue;
             void *ty = f_field_get_type(f);
             int code = rkTypeCode(ty), how = RK_CUR_NONE, rank = 0;
             void *fc = rkTypeClass(ty);
             if (fc && rkDerives(fc, "BaseGameClient")) { how = RK_CUR_FIELD_CLIENT; rank = 4; }
             else if (code == RK_T_STRING && rkNameHas(fn, "ID")) { how = RK_CUR_FIELD_ID; rank = 3; }
-            else if (code == RK_T_I4 && !rkNameHas(fn, "Count") && !rkNameHas(fn, "Time") &&
-                     !rkNameHas(fn, "Round") && !rkNameHas(fn, "Num") && !rkNameHas(fn, "Start")) {
+            else if (code == RK_T_I4) {
                 if (rkNameHas(fn, "Seat")) { how = RK_CUR_FIELD_SEAT; rank = 2; }
-                else if (rkNameHas(fn, "Index") || rkNameHas(fn, "Player") || rkNameHas(fn, "Turn")) {
+                else if (rkNameHas(fn, "Index") || rkNameHas(fn, "Player")) {
                     how = RK_CUR_FIELD_INDEX; rank = 1;
                 }
             }
+            rank = rank ? rank * 16 + sc : 0;
             if (rank > bestRank) { bestRank = rank; bestOff = f_field_get_offset(f); bestHow = how; bestName = fn; }
         }
     }
