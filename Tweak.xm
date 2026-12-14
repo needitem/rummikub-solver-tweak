@@ -99,6 +99,10 @@ typedef void*        (*t_type_get_object)(void*);
 typedef const void*  (*t_class_from_name2)(const void*, const char*, const char*);
 typedef void*        (*t_object_new)(void*);
 typedef void*        (*t_object_get_class)(void*);
+typedef void*        (*t_class_get_nested_types)(void*, void**);
+typedef void*        (*t_class_from_type)(void*);
+typedef bool         (*t_class_is_valuetype)(void*);
+typedef int          (*t_type_get_type)(void*);
 
 static t_domain_get            f_domain_get;
 static t_thread_attach         f_thread_attach;
@@ -132,6 +136,12 @@ static t_class_get_type         f_class_get_type;
 static t_type_get_object        f_type_get_object;
 static t_object_new             f_object_new;
 static t_object_get_class       f_object_get_class;
+// Optional: used only to locate Card.CardValue and its layout (resolveOffsets);
+// none of them is required, so none is in missingSyms.
+static t_class_get_nested_types f_class_get_nested_types;
+static t_class_from_type        f_class_from_type;
+static t_class_is_valuetype     f_class_is_valuetype;
+static t_type_get_type          f_type_get_type;
 static const void *gAsmImg = NULL;   // Assembly-CSharp.dll
 static const void *gCoreImg = NULL;  // UnityEngine.CoreModule.dll
 
@@ -176,6 +186,11 @@ static BOOL resolveAPI(void) {
     SYM(f_type_get_object, "il2cpp_type_get_object");
     SYM(f_object_new, "il2cpp_object_new");
     SYM(f_object_get_class, "il2cpp_object_get_class");
+    SYM(f_class_get_nested_types, "il2cpp_class_get_nested_types");
+    SYM(f_class_from_type, "il2cpp_class_from_type");
+    if (!f_class_from_type) SYM(f_class_from_type, "il2cpp_class_from_il2cpp_type");
+    SYM(f_class_is_valuetype, "il2cpp_class_is_valuetype");
+    SYM(f_type_get_type, "il2cpp_type_get_type");
     return f_domain_get && f_thread_attach && f_domain_get_assemblies &&
            f_assembly_get_image && f_image_get_name && f_image_get_class_count &&
            f_image_get_class && f_class_get_name && f_class_get_namespace &&
@@ -254,8 +269,15 @@ static void *gView = NULL;
 
 // IL2CPP field offsets, resolved at runtime via il2cpp_field_get_offset so the
 // tweak survives game updates that change the managed class layout.
+// resolved covers the four top-level classes. Card.CardValue is a nested type
+// that il2cpp_class_from_name cannot see, so it is resolved on its own (cv*),
+// possibly later, from a live tile (rkGatherTiles).
 static struct {
     bool resolved;
+    bool cvResolved;        // cv_* are valid
+    bool cvEmbedded;        // Card.Value is a value type stored inline in Card
+    bool cvKindKnown;       // cvEmbedded came from the field's type, not assumed
+    char cvHow;             // 'a' by name, 'b' nested type, 'c' field type, 'd' live object
     size_t card_OwnerPlayerID, card_CardID, card_Location;
     size_t card_PositionX, card_PositionY;
     size_t card_MoveType, card_Value;
@@ -458,6 +480,19 @@ static int rkSolveTiles(const RKPickTile *t, int nt, RKResult *out) {
     return rk_solve_ex(board, rack, jb, jr, out);
 }
 
+// Could these picks come from a real game? Every numbered tile has a face on the
+// 4x13 grid, and the set holds 2 jokers (more than 4 is never real). otherJokers:
+// jokers among the gathered tiles that are not in t. Tiles read at wrong offsets
+// fail this (garbage faces, or nearly every tile a joker); solving them is noise.
+static int rkTilesPlausible(const RKPickTile *t, int nt, int otherJokers) {
+    int jokers = otherJokers;
+    for (int i = 0; i < nt; i++) {
+        if (t[i].j) { jokers++; continue; }
+        if (t[i].c < 0 || t[i].c >= NCOL || t[i].n < 1 || t[i].n > NNUM) return 0;
+    }
+    return jokers <= 4;
+}
+
 // Choose a physical tile for a solver slot. Rummikub has two of every tile, so a
 // value can match two copies; picking the wrong one makes a set that is already
 // correct on the board move for nothing, or leaves two sets fighting over the
@@ -557,12 +592,15 @@ static void *rkScratch(void **buf, int *cap, int n, size_t elem) {
 // that call, so the next solve may overwrite it.
 static RKResult gBridgeRes;
 
-typedef enum { RK_SOLVE_NOTILES, RK_SOLVE_INFEASIBLE, RK_SOLVE_OK } RKSolveStatus;
+typedef enum { RK_SOLVE_NOTILES, RK_SOLVE_INFEASIBLE, RK_SOLVE_OK, RK_SOLVE_BADREAD } RKSolveStatus;
+static NSString * const kRKBadReadMsg = @"타일 값을 못 읽음 — 오프셋 불일치 (게임 업데이트?)";
 
 // One pass over the gathered tiles into a pick array (*outRec, *outN; owned here and
 // valid until the next call), then one rk_solve_ex into *res. grid: also read the
 // board tiles' gx/gy (the set matcher needs them; the rack overlay does not).
 // RK_SOLVE_INFEASIBLE leaves res empty (placed -1, no sets, nothing to place).
+// RK_SOLVE_BADREAD: the tiles fail rkTilesPlausible (values read at offsets that do
+// not match this build); nothing is solved and res is left empty.
 static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, RKResult *res,
                                      RKPickTile **outRec, int *outN) {
     static void *sBuf = NULL; static int sCap = 0;
@@ -570,7 +608,7 @@ static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, R
     if (!tiles.count) return RK_SOLVE_NOTILES;
     RKPickTile *rec = (RKPickTile *)rkScratch(&sBuf, &sCap, (int)MIN(tiles.count, (NSUInteger)INT_MAX),
                                               sizeof(RKPickTile));
-    int n = 0;
+    int n = 0, otherJokers = 0;
     if (rec) {
         int i = 0;
         for (NSDictionary *t in tiles) {
@@ -581,11 +619,14 @@ static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, R
                 p->loc = loc; p->used = 0; p->src = i;
                 p->gx = (grid && loc == 2) ? [t[@"gx"] intValue] : 0;
                 p->gy = (grid && loc == 2) ? [t[@"gy"] intValue] : 0;
+            } else if ([t[@"j"] boolValue]) {
+                otherJokers++;
             }
             if (++i >= sCap) break;
         }
     }
     *outRec = rec; *outN = n;
+    if (!rkTilesPlausible(rec, n, otherJokers)) { rkResEmpty(res); return RK_SOLVE_BADREAD; }
     return rkSolveTiles(rec, n, res) < 0 ? RK_SOLVE_INFEASIBLE : RK_SOLVE_OK;
 }
 
@@ -596,7 +637,12 @@ static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, R
 // once the game is running). Removes any dependency on the capture thread.
 static BOOL resolveOffsets(void);  // defined below
 static BOOL ensureImages(void) {
-    if (gAsmImg && gCoreImg) return YES;
+    if (gAsmImg && gCoreImg) {
+        // A first resolve can fail while classes are still coming up; retry it
+        // (returns at once when already resolved).
+        if (!OFF.resolved) resolveOffsets();
+        return YES;
+    }
     tryGrabUnityHandle();
     if (!resolveAPI()) return NO;
     void *dom = f_domain_get(); if (!dom) return NO;
@@ -614,21 +660,90 @@ static BOOL ensureImages(void) {
     return YES;
 }
 
+typedef struct { const char *name; size_t *dst; } RKFieldSpec;
+
+// Writes the offset of each listed instance field of cls (the list ends at a NULL
+// name, at most 32 entries) and returns how many distinct entries were found.
+static int rkResolveFields(void *cls, const RKFieldSpec *fs) {
+    if (!cls || !f_class_get_fields || !f_field_get_name || !f_field_get_offset) return 0;
+    unsigned got = 0; int found = 0;
+    void *iter = NULL, *field;
+    while ((field = f_class_get_fields(cls, &iter))) {
+        const char *fn = f_field_get_name(field);
+        if (!fn) continue;
+        int flags = f_field_get_flags ? f_field_get_flags(field) : 0;
+        if (flags & 0x10) continue;                       // FIELD_ATTRIBUTE_STATIC
+        for (int j = 0; j < 32 && fs[j].name; j++) {
+            if (strcmp(fn, fs[j].name) != 0) continue;
+            *fs[j].dst = f_field_get_offset(field);
+            if (!(got & (1u << j))) { got |= 1u << j; found++; }
+            break;
+        }
+    }
+    return found;
+}
+
+// Take Color/NumericValue/IsJoker from cls, committing to OFF only when all three
+// are there. how: see OFF.cvHow. For an embedded struct il2cpp reports boxed-object
+// offsets, which include the 0x10 header, so anything smaller cannot be right.
+static BOOL rkCardValueFrom(void *cls, char how) {
+    if (!cls) return NO;
+    size_t c = 0, n = 0, j = 0;
+    const RKFieldSpec fs[] = { {"Color", &c}, {"NumericValue", &n}, {"IsJoker", &j}, {NULL, NULL} };
+    if (rkResolveFields(cls, fs) != 3) return NO;
+    bool emb = OFF.cvEmbedded;
+    if (!OFF.cvKindKnown && how != 'd' && f_class_is_valuetype) emb = f_class_is_valuetype(cls);
+    if (emb && (c < 0x10 || n < 0x10 || j < 0x10)) return NO;
+    OFF.cv_Color = c; OFF.cv_NumericValue = n; OFF.cv_IsJoker = j;
+    OFF.cvEmbedded = emb; OFF.cvHow = how; OFF.cvResolved = true;
+    return YES;
+}
+
+// Card.CardValue is nested in Card, and il2cpp_class_from_name only indexes
+// top-level types, so a by-name lookup alone returns NULL. Tried in order:
+// (a) by name, in case a build un-nests it; (b) among Card's nested types;
+// (c) the class of Card.Value's declared type. (d), the class of a live
+// Card.Value object, is rkGatherTiles' job. Without the symbols to tell, Value
+// is taken to be a reference (the historically verified layout).
+static void rkResolveCardValue(void *cardCls) {
+    if (OFF.cvResolved) return;
+    void *vType = NULL;
+    if (cardCls && f_class_get_fields && f_field_get_name && f_field_get_type) {
+        void *iter = NULL, *field;
+        while ((field = f_class_get_fields(cardCls, &iter))) {
+            const char *fn = f_field_get_name(field);
+            int flags = f_field_get_flags ? f_field_get_flags(field) : 0;
+            if (fn && !(flags & 0x10) && strcmp(fn, "Value") == 0) { vType = f_field_get_type(field); break; }
+        }
+    }
+    if (vType && f_type_get_type) {                       // IL2CPP_TYPE_VALUETYPE = 0x11
+        OFF.cvEmbedded = f_type_get_type(vType) == 0x11;
+        OFF.cvKindKnown = true;
+    }
+    if (gAsmImg && f_class_from_name &&
+        rkCardValueFrom(f_class_from_name(gAsmImg, "", "CardValue"), 'a')) return;
+    if (cardCls && f_class_get_nested_types && f_class_get_name) {
+        void *iter = NULL, *nc;
+        while ((nc = f_class_get_nested_types(cardCls, &iter))) {
+            const char *nm = f_class_get_name(nc);
+            if (nm && strcmp(nm, "CardValue") == 0 && rkCardValueFrom(nc, 'b')) return;
+        }
+    }
+    if (vType && f_class_from_type) rkCardValueFrom(f_class_from_type(vType), 'c');
+}
+
 static BOOL resolveOffsets(void) {
     if (OFF.resolved) return YES;
     if (!gAsmImg || !f_class_from_name || !f_class_get_fields ||
         !f_field_get_name || !f_field_get_offset) return NO;
 
-    struct { const char *cls; const char *ns;
-             struct { const char *name; size_t *dst; } fields[12]; } specs[] = {
+    // Top-level classes only (by name); Card.CardValue is nested, see rkResolveCardValue.
+    struct { const char *cls; const char *ns; RKFieldSpec fields[12]; } specs[] = {
         { "Card", "", {
             {"OwnerPlayerID", &OFF.card_OwnerPlayerID}, {"CardID", &OFF.card_CardID},
             {"Location", &OFF.card_Location}, {"PositionX", &OFF.card_PositionX},
             {"PositionY", &OFF.card_PositionY}, {"MoveType", &OFF.card_MoveType},
             {"Value", &OFF.card_Value}, {NULL,NULL} }},
-        { "CardValue", "", {
-            {"Color", &OFF.cv_Color}, {"NumericValue", &OFF.cv_NumericValue},
-            {"IsJoker", &OFF.cv_IsJoker}, {NULL,NULL} }},
         { "TileContainer", "", {
             {"CardData", &OFF.tc_CardData}, {"CachedTransform", &OFF.tc_CachedTransform},
             {"CurrentTargetPosition", &OFF.tc_CurrentTargetPosition},
@@ -650,28 +765,40 @@ static BOOL resolveOffsets(void) {
             {"MovedCards", &OFF.md_MovedCards}, {NULL,NULL} }},
     };
 
+    // Every listed field counts, found or not: a class that is missing (or not up
+    // yet) leaves resolved false, and ensureImages retries on the next call.
     int total = 0, found = 0;
-    for (int s = 0; s < 5; s++) {
+    void *cardCls = NULL;
+    for (size_t s = 0; s < sizeof(specs) / sizeof(specs[0]); s++) {
+        for (int j = 0; specs[s].fields[j].name; j++) total++;
         void *cls = f_class_from_name(gAsmImg, specs[s].ns, specs[s].cls);
         if (!cls) continue;
-        void *iter = NULL, *field;
-        while ((field = f_class_get_fields(cls, &iter))) {
-            const char *fn = f_field_get_name(field);
-            if (!fn) continue;
-            int flags = f_field_get_flags ? f_field_get_flags(field) : 0;
-            if (flags & 0x10) continue;
-            for (int j = 0; specs[s].fields[j].name; j++) {
-                if (strcmp(fn, specs[s].fields[j].name) == 0) {
-                    *specs[s].fields[j].dst = f_field_get_offset(field);
-                    found++;
-                    break;
-                }
-            }
-        }
-        for (int j = 0; specs[s].fields[j].name; j++) total++;
+        if (strcmp(specs[s].cls, "Card") == 0) cardCls = cls;
+        found += rkResolveFields(cls, specs[s].fields);
     }
+    rkResolveCardValue(cardCls);
     OFF.resolved = (found == total);
     return OFF.resolved;
+}
+
+// Colour (0..3), 0-based number and joker flag of a Card's value; NO when the
+// CardValue layout is unresolved or the card has no value object. Reference
+// layout: Card.Value points to a CardValue object. Embedded: the struct sits
+// inline at card + card_Value, and the cv_* offsets (which include the 0x10
+// object header) are rebased onto it; there is no pointer to null-check.
+static BOOL rkReadCardValue(void *card, int *color, int *num0, bool *joker) {
+    if (!card || !OFF.cvResolved) return NO;
+    const char *base;
+    if (OFF.cvEmbedded) {
+        base = (const char *)card + OFF.card_Value - 0x10;
+    } else {
+        base = *(const char * const *)((const char *)card + OFF.card_Value);
+        if (!base) return NO;
+    }
+    *color = *(const int *)(base + OFF.cv_Color);
+    *num0  = *(const int *)(base + OFF.cv_NumericValue);
+    *joker = *(const unsigned char *)(base + OFF.cv_IsJoker) != 0;
+    return YES;
 }
 
 // The capture hooks used to be installed only from the background recon thread,
@@ -1311,7 +1438,7 @@ static int rkReadLiveTiles(void *view, RKLiveTile **out) {
         void *transform = *(void**)((char*)tc + OFF.tc_CachedTransform);
         void *card = *(void**)((char*)tc + OFF.tc_CardData);
         if (!transform || !card) continue;
-        void *val = *(void**)((char*)card + OFF.card_Value); if (!val) continue;
+        if (!OFF.cvEmbedded && !*(void**)((char*)card + OFF.card_Value)) continue;   // embedded: no pointer
         RKLiveTile *t = &buf[n++];
         t->id  = *(int*)((char*)card + OFF.card_CardID);
         t->loc = *(int*)((char*)card + OFF.card_Location);
@@ -1359,11 +1486,34 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
     void *arr = *(void**)((char*)view + OFF.gv_Tiles);
     size_t cnt = (arr && f_array_length) ? f_array_length(arr) : 0;
     if (!arr || cnt == 0) return nil;
+    void **elems = (void**)((char*)arr + 0x20);
+
+    // (d) CardValue still unresolved and Card.Value a reference: take the layout
+    // from the class of the first live value object. No tiles until it resolves —
+    // reading at unresolved offsets gives the klass pointer's bytes, not values.
+    if (!OFF.cvResolved && !OFF.cvEmbedded && f_object_get_class) {
+        for (size_t i = 0; i < cnt; i++) {
+            void *tc = elems[i]; if (!tc) continue;
+            void *card = *(void**)((char*)tc + OFF.tc_CardData); if (!card) continue;
+            void *val = *(void**)((char*)card + OFF.card_Value); if (!val) continue;
+            rkCardValueFrom(f_object_get_class(val), 'd');
+            break;
+        }
+    }
+    if (!OFF.cvResolved) {
+        static BOOL sSaidUnresolved = NO;
+        if (!sSaidUnresolved && rkLogOn()) {
+            sSaidUnresolved = YES;
+            RKLOG(@"[read] Card.CardValue offsets unresolved (a-d failed, %s) - no tiles",
+                  OFF.cvEmbedded ? "embedded" : "ref");
+        }
+        return nil;
+    }
+
     void *cam = f_runtime_invoke(mMain, NULL, NULL, &exc);
     if (!cam) { return nil; }
 
     NSMutableArray *out = [NSMutableArray array];
-    void **elems = (void**)((char*)arr + 0x20);
     for (size_t i = 0; i < cnt; i++) {
         void *tcInst = elems[i]; if (!tcInst) continue;
         void *transform = *(void**)((char*)tcInst + OFF.tc_CachedTransform);
@@ -1371,10 +1521,9 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         if (!transform || !card) continue;
         int loc = *(int*)((char*)card + OFF.card_Location);
         void *owner = *(void**)((char*)card + OFF.card_OwnerPlayerID);
-        void *val = *(void**)((char*)card + OFF.card_Value); if (!val) continue;
-        int color = *(int*)((char*)val + OFF.cv_Color);
-        int num = *(int*)((char*)val + OFF.cv_NumericValue) + 1;
-        bool joker = *(bool*)((char*)val + OFF.cv_IsJoker);
+        int color = 0, num0 = 0; bool joker = false;
+        if (!rkReadCardValue(card, &color, &num0, &joker)) continue;
+        int num = num0 + 1;
         int cardID = *(int*)((char*)card + OFF.card_CardID);
         int posX = *(int*)((char*)card + OFF.card_PositionX);
         int posY = *(int*)((char*)card + OFF.card_PositionY);
@@ -1427,6 +1576,24 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
     if (myID && ![myID isEqualToString:lastMyID]) {
         lastMyID = myID;
 
+    }
+    // One line per change: how the value layout was resolved and what was read.
+    // No player ids here — only whether mine was identified.
+    if (rkLogOn()) {
+        int nBoard = 0, nRack = 0, nOther = 0, nJoker = 0, nMine = 0;
+        for (NSDictionary *t in res) {
+            int l = [t[@"loc"] intValue];
+            if (l == 2) nBoard++; else if (l == 1) nRack++; else nOther++;
+            if ([t[@"j"] boolValue]) nJoker++;
+            if (l == 1 && [t[@"mine"] boolValue]) nMine++;
+        }
+        NSString *sum = [NSString stringWithFormat:
+            @"[read] cv Color@0x%zx Num@0x%zx Joker@0x%zx via %c %s | tiles=%lu board=%d rack=%d other=%d jokers=%d mineRack=%d myID=%s",
+            OFF.cv_Color, OFF.cv_NumericValue, OFF.cv_IsJoker, OFF.cvHow ? OFF.cvHow : '?',
+            OFF.cvEmbedded ? "embedded" : "ref", (unsigned long)res.count,
+            nBoard, nRack, nOther, nJoker, nMine, myID ? "found" : "none"];
+        static NSString *lastSum = nil;
+        if (![sum isEqualToString:lastSum]) { lastSum = sum; RKLOG(@"%@", sum); }
     }
     return res;
 }
@@ -1536,12 +1703,19 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
     NSArray *tiles = rkGatherTiles(H, scale);
     if (!tiles.count) { [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"]; return; }
-    // An infeasible board gives an empty result (nothing to place), which rings
-    // nothing and says so below - what the user saw before as well.
+    // A bad read or an infeasible board rings nothing and says which it was: both
+    // used to fall through to "nothing to play", which is not what is going on.
     RKResult *res = &gBridgeRes;
     RKPickTile *rec = NULL; int nRec = 0;
-    if (rkSolveGathered(tiles, NO, res, &rec, &nRec) == RK_SOLVE_NOTILES) {
+    RKSolveStatus solveSt = rkSolveGathered(tiles, NO, res, &rec, &nRec);
+    if (solveSt == RK_SOLVE_NOTILES) {
         [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return;
+    }
+    if (solveSt == RK_SOLVE_BADREAD || solveSt == RK_SOLVE_INFEASIBLE) {
+        gDraw.highlights = @[]; [gDraw setNeedsDisplay];
+        [self toast:solveSt == RK_SOLVE_BADREAD ? kRKBadReadMsg
+                                                : @"보드를 유효한 세트로 해석 못함 — 놓다 만 타일 정리 후 다시"];
+        return;
     }
 
     // Match against MY rack only, so a tile is ringed where it sits in the hand
@@ -1727,9 +1901,9 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
     // the "no sets" toast below, as before.
     RKResult *res = &gBridgeRes;
     RKPickTile *rec = NULL; int nRec = 0;
-    if (rkSolveGathered(tiles, YES, res, &rec, &nRec) == RK_SOLVE_NOTILES) {
-        [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return;
-    }
+    RKSolveStatus solveSt = rkSolveGathered(tiles, YES, res, &rec, &nRec);
+    if (solveSt == RK_SOLVE_NOTILES) { [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return; }
+    if (solveSt == RK_SOLVE_BADREAD) { [self toast:kRKBadReadMsg]; return; }   // never plan on garbage
 
     int bx = 0, bw = 0, by = 0, bh = 0;
     if (!rkBoardBounds(tiles, &bx, &bw, &by, &bh)) { [self toast:@"보드 크기 못 읽음"]; return; }
