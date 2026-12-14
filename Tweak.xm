@@ -1939,6 +1939,7 @@ static RKLiveIndex gAutoIndex;
 // Owner id of my face-up rack, as rkGatherTiles last worked it out (AUTO's turn
 // check compares the current player against it).
 static NSString *gMyID = nil;
+static BOOL gRigApplied = NO;   // deck rig: already applied this match
 
 static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) {
     if (!ensureImages() || !OFF.resolved) { return nil; }
@@ -2061,7 +2062,10 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         m[@"mine"] = @(mine);
         [res addObject:m];
     }
-    if (myID) gMyID = myID;            // AUTO's turn check compares against it
+    if (myID) {
+        if (!gMyID || ![gMyID isEqualToString:myID]) gRigApplied = NO;
+        gMyID = myID;
+    }
     // One line per change: how the value layout was resolved and what was read.
     // No player ids here — only whether mine was identified.
     if (rkLogOn()) {
@@ -2570,10 +2574,79 @@ static NSTimeInterval gAutoTick = 0.6;
 static UIView *gSpeedPanel = nil;
 static UILabel *gSpeedLabel = nil;
 
+// ================= Deck rig: rewrite my hand to a perfect 14-tile set =================
+static BOOL gRigDeck = NO;
+static NSString * const kRigKey = @"rk_rig";
+static UIButton *gRigBtn = nil;
+
+static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
+    if (!card || !OFF.cvResolved) return NO;
+    char *base;
+    if (OFF.cvEmbedded) {
+        base = (char *)card + OFF.card_Value - 0x10;
+    } else {
+        base = *(char **)((char *)card + OFF.card_Value);
+        if (!base) return NO;
+    }
+    *(int *)(base + OFF.cv_Color) = color;
+    *(int *)(base + OFF.cv_NumericValue) = num0;
+    *(unsigned char *)(base + OFF.cv_IsJoker) = joker ? 1 : 0;
+    return YES;
+}
+
+// Pre-computed perfect hand (14 tiles, all valid runs, 101 points):
+//   Color 0: 1,2,3       Color 1: 4,5,6
+//   Color 2: 7,8,9,10    Color 3: 10,11,12,13
+typedef struct { int color; int num0; } RKRigTile;
+static const RKRigTile kRigHand[14] = {
+    {0,0},{0,1},{0,2},
+    {1,3},{1,4},{1,5},
+    {2,6},{2,7},{2,8},{2,9},
+    {3,9},{3,10},{3,11},{3,12},
+};
+
+static void rkRigMyHand(void) {
+    if (!ensureImages() || !OFF.resolved || !OFF.cvResolved) return;
+    if (!gView) gView = rkFindObject(gAsmImg, "", "RmkbGameView3D");
+    if (!gView) return;
+    void *arr = *(void**)((char*)gView + OFF.gv_Tiles);
+    size_t cnt = (arr && f_array_length) ? f_array_length(arr) : 0;
+    if (!arr || cnt == 0) return;
+    void **elems = (void**)((char*)arr + 0x20);
+
+    if (!gMyID) { RKLOG(@"[rig] no myID yet"); return; }
+
+    NSMutableArray *myCards = [NSMutableArray array];
+    for (size_t i = 0; i < cnt; i++) {
+        void *tc = elems[i]; if (!tc) continue;
+        void *card = *(void**)((char*)tc + OFF.tc_CardData); if (!card) continue;
+        int loc = *(int*)((char*)card + OFF.card_Location);
+        if (loc != 1) continue;
+        void *owner = *(void**)((char*)card + OFF.card_OwnerPlayerID);
+        NSString *os = owner ? decodeString(owner) : @"";
+        if ([os isEqualToString:gMyID]) [myCards addObject:[NSValue valueWithPointer:card]];
+    }
+
+    if ((int)myCards.count < 14) {
+        RKLOG(@"[rig] only %d rack cards, need 14", (int)myCards.count);
+        return;
+    }
+
+    int wrote = 0;
+    for (int i = 0; i < 14 && i < (int)myCards.count; i++) {
+        void *card = [myCards[i] pointerValue];
+        if (rkWriteCardValue(card, kRigHand[i].color, kRigHand[i].num0, false))
+            wrote++;
+    }
+    gRigApplied = YES;
+    RKLOG(@"[rig] rewrote %d/14 rack cards to perfect hand", wrote);
+}
+
 static void rkLoadAutoTick(void) {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:kAutoTickKey];
     if (v >= kAutoTickMin && v <= kAutoTickMax) gAutoTick = v;
     gRobotMode = [[NSUserDefaults standardUserDefaults] boolForKey:kRobotKey];
+    gRigDeck = [[NSUserDefaults standardUserDefaults] boolForKey:kRigKey];
 }
 
 // A floating control: tap to act, drag to move it out of the way.
@@ -2747,6 +2820,16 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     gSpeedLabel = nil;
 }
 
++ (void)toggleRig {
+    gRigDeck = !gRigDeck;
+    gRigApplied = NO;
+    [[NSUserDefaults standardUserDefaults] setBool:gRigDeck forKey:kRigKey];
+    gRigBtn.backgroundColor = gRigDeck ? [[UIColor systemPurpleColor] colorWithAlphaComponent:0.95]
+                                       : [[UIColor systemGrayColor] colorWithAlphaComponent:0.9];
+    [gRigBtn setTitle:gRigDeck ? @"🃏 ON" : @"🃏 덱조작" forState:UIControlStateNormal];
+    [self toast:gRigDeck ? @"덱 조작 ON — AUTO 첫 턴에 적용" : @"덱 조작 OFF"];
+}
+
 + (void)styleAuto:(BOOL)on {
     gAutoBtn.backgroundColor = on ? [[UIColor systemRedColor] colorWithAlphaComponent:0.95]
                                   : [[UIColor systemOrangeColor] colorWithAlphaComponent:0.9];
@@ -2876,6 +2959,18 @@ static int rkMyRackCount(NSArray *tiles) {
         [self toast:@"AUTO: 타일을 못 읽음 — 이번 차례는 건너뜀"];
         rkTurnGiveUp(&gTurn);
         return;
+    }
+    if (gRigDeck && !gRigApplied) {
+        rkRigMyHand();
+        if (gRigApplied) {
+            [self toast:@"🃏 덱 조작 완료 — 완벽 핸드"];
+            CGFloat H = gWin.bounds.size.height;
+            CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
+            tiles = rkGatherTiles(H, scale);
+            if (!tiles.count) { rkTurnGiveUp(&gTurn); return; }
+        } else {
+            [self toast:@"🃏 덱 조작 실패 — 정상 플레이"];
+        }
     }
     // Before my first meld only my own tiles may form sets (no board access), so
     // solve the rack alone and require 30 points. Unknown counts as "before".
@@ -3406,7 +3501,12 @@ static int rkMyRackCount(NSArray *tiles) {
     gAutoBtn = ab;
     rkLoadAutoTick();
 
-
+    UIButton *rigB = rkMakeButton(gRigDeck ? @"🃏 ON" : @"🃏 덱조작",
+                                  gRigDeck ? [UIColor systemPurpleColor] : [UIColor systemGrayColor],
+                                  CGRectMake(b.size.width - 92, 152, 78, 40),
+                                  self, @selector(toggleRig));
+    [root addSubview:rigB];
+    gRigBtn = rigB;
 
     // Full-screen transparent draw layer for AR highlights/lines (touch passes through).
     RKDrawView *dv = [[RKDrawView alloc] initWithFrame:b];
