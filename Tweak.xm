@@ -1657,7 +1657,7 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
                     }
                     int Ln = rkRunEndingAt(L, ids, n, coreI - 1); if (Ln < 1) Ln = 1;
                     start = coreI - Ln; len = Ln;
-                    tx = coreL; ty = coreRow; attach = ids[coreI];
+                    tx = coreL - len; ty = coreRow; attach = ids[coreI];
                 }
             } else {
                 // Seed the set: the largest run it already has, moved somewhere stable.
@@ -2731,17 +2731,28 @@ static void rkRigMyHand(void) {
     RKLOG(@"[rig] rewrote %d/14 rack cards to perfect hand", wrote);
 
     // Rebuild tile visuals so the screen shows the rigged values.
-    // PrepareTileObjects re-reads CardData and updates textures/materials.
     if (gView && f_class_from_name && f_class_get_method_from_name && f_runtime_invoke) {
-        static void *sPrep = NULL; static BOOL sPrepTried = NO;
+        static void *sPrep = NULL; static int sPrepN = -1; static BOOL sPrepTried = NO;
         if (!sPrepTried) {
             void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
-            if (vcls) sPrep = f_class_get_method_from_name(vcls, "PrepareTileObjects", 0);
+            if (vcls) {
+                for (int p = 0; p <= 2 && !sPrep; p++) {
+                    sPrep = f_class_get_method_from_name(vcls, "PrepareTileObjects", p);
+                    if (sPrep) sPrepN = p;
+                }
+            }
             sPrepTried = YES;
+            RKLOG(@"[rig] PrepareTileObjects params=%d %s", sPrepN, sPrep ? "found" : "not found");
         }
         if (sPrep) {
             void *exc = NULL;
-            f_runtime_invoke(sPrep, gView, NULL, &exc);
+            if (sPrepN == 0) {
+                f_runtime_invoke(sPrep, gView, NULL, &exc);
+            } else {
+                void *gd = rkGameData();
+                void *args[2] = { gd, NULL };
+                f_runtime_invoke(sPrep, gView, args, &exc);
+            }
             RKLOG(@"[rig] PrepareTileObjects -> %s", exc ? "exception" : "ok");
         }
     }
