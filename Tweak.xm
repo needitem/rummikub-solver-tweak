@@ -1753,16 +1753,41 @@ static int rkRackTilesPlaced(const RKResult *r, int boardJokers) {
 }
 
 enum { RK_TURN_DRAW = 0, RK_TURN_PLAY = 1 };
-// AUTO plays only a turn that empties the rack (goes out); anything less is a
-// draw. rackPlaced: rack tiles the solver puts down, jokers included
-// (rkRackTilesPlaced); rackTotal: tiles on my rack. Before the first meld the glue
-// solves the rack alone (no board access), so going out then also has to reach
-// minMeld points.
+// What AUTO does with a solved turn. rackPlaced: rack tiles the solver puts down,
+// jokers included (rkRackTilesPlaced); rackTotal: tiles on my rack.
+//  - Before my first meld the glue solves my rack alone (no board access). Any meld
+//    of minMeld points or more is played, whether or not it empties the rack;
+//    short of that, draw.
+//  - After it, play only a turn that empties the rack (goes out); anything less
+//    is a draw.
 static int rkTurnChoice(int rackPlaced, int rackTotal, int firstMeldPending, int meldPoints,
                         int minMeld) {
-    if (rackTotal <= 0 || rackPlaced != rackTotal) return RK_TURN_DRAW;
-    if (firstMeldPending && meldPoints < minMeld) return RK_TURN_DRAW;
-    return RK_TURN_PLAY;
+    if (rackTotal <= 0 || rackPlaced <= 0 || rackPlaced > rackTotal) return RK_TURN_DRAW;
+    if (firstMeldPending) return meldPoints >= minMeld ? RK_TURN_PLAY : RK_TURN_DRAW;
+    return rackPlaced == rackTotal ? RK_TURN_PLAY : RK_TURN_DRAW;
+}
+
+// Before my first meld: the solver maximises tiles, not points, so its pick can
+// fall short of minMeld while another meld reaches it (red 8-9-10 = 27 beside
+// the 10s group red/blue/black 10 = 30 share red 10; both use 3 tiles). Leaving
+// the low numbers out steers it to the high sets. Returns the smallest floor t in
+// 1..NNUM whose rack (numbered tiles >= t, every joker kept) solves to at least
+// minMeld points, 0 if none does. 1 means the plain rack solve already reaches it.
+// scratch receives the last solve.
+static int rkFirstMeldFloor(const int rack[NCOL][NNUM + 1], int jokers, int minMeld,
+                            RKResult *scratch) {
+    int board[NCOL][NNUM + 1], sub[NCOL][NNUM + 1];
+    memset(board, 0, sizeof(board));
+    for (int t = 1; t <= NNUM; t++) {
+        int any = 0;
+        memset(sub, 0, sizeof(sub));
+        for (int c = 0; c < NCOL; c++)
+            for (int n = t; n <= NNUM; n++) { sub[c][n] = rack[c][n]; any += rack[c][n]; }
+        if (!any) break;
+        if (rk_solve_ex(board, sub, 0, jokers, scratch) > 0 && rkResultPoints(scratch) >= minMeld)
+            return t;
+    }
+    return 0;
 }
 
 enum { RK_PH_IDLE = 0,      // waiting for my turn
@@ -2836,6 +2861,25 @@ static int rkMyRackCount(NSArray *tiles) {
         solveTiles = rackOnly;
     }
     RKResult *res = &gBridgeRes;
+    // Before the first meld, find the rack floor whose solve reaches 30 points
+    // (see rkFirstMeldFloor) and solve that part of the rack.
+    int meldFloor = 1;
+    if (pending) {
+        int rk[NCOL][NNUM + 1]; int jr = 0;
+        memset(rk, 0, sizeof(rk));
+        for (NSDictionary *t in solveTiles) {
+            if ([t[@"j"] boolValue]) { jr++; continue; }
+            const int c = [t[@"c"] intValue], n = [t[@"n"] intValue];
+            if (c >= 0 && c < NCOL && n >= 1 && n <= NNUM) rk[c][n]++;
+        }
+        meldFloor = rkFirstMeldFloor(rk, jr, RK_MIN_FIRST_MELD, res);
+        if (meldFloor > 1) {
+            NSMutableArray *high = [NSMutableArray array];
+            for (NSDictionary *t in solveTiles)
+                if ([t[@"j"] boolValue] || [t[@"n"] intValue] >= meldFloor) [high addObject:t];
+            solveTiles = high;
+        }
+    }
     RKPickTile *rec = NULL; int nRec = 0;
     RKSolveStatus st = rkSolveGathered(solveTiles, YES, res, &rec, &nRec);
     if (st == RK_SOLVE_BADREAD) { [self toast:kRKBadReadMsg]; rkTurnGiveUp(&gTurn); return; }
@@ -2846,7 +2890,9 @@ static int rkMyRackCount(NSArray *tiles) {
         rkTurnGiveUp(&gTurn);
         return;
     }
-    // Play only when every tile on my rack goes down this turn; otherwise draw.
+    // Before the first meld: play a 30-point meld, whatever is left on the rack.
+    // After it: play only when every tile on my rack goes down this turn.
+    // Otherwise draw.
     int boardJokers = 0;
     for (NSDictionary *t in solveTiles)
         if ([t[@"loc"] intValue] == 2 && [t[@"j"] boolValue]) boardJokers++;
@@ -2854,11 +2900,12 @@ static int rkMyRackCount(NSArray *tiles) {
     int placed = st == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : 0;
     int points = rkResultPoints(res);
     int choice = rkTurnChoice(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD);
-    RKLOG(@"[turn] decide: firstMeld=%d placed=%d/%d points=%d -> %s", fm, placed, rackTotal,
-          points, choice == RK_TURN_PLAY ? "play (all tiles)" : "draw");
+    RKLOG(@"[turn] decide: firstMeld=%d floor=%d placed=%d/%d points=%d -> %s", fm, meldFloor,
+          placed, rackTotal, points,
+          choice == RK_TURN_DRAW ? "draw" : pending ? "play (first meld)" : "play (all tiles)");
     if (choice == RK_TURN_DRAW) {
-        if (placed > 0 && placed == rackTotal && pending)
-            [self toast:[NSString stringWithFormat:@"AUTO: 첫 등록 %d점 < 30 — 한 장 뽑음", points]];
+        if (pending)
+            [self toast:@"AUTO: 첫 등록 30점을 못 만듦 — 한 장 뽑음"];
         else if (placed > 0)
             [self toast:[NSString stringWithFormat:@"AUTO: 다 낼 수 없음 (%d/%d장) — 한 장 뽑음",
                          placed, rackTotal]];

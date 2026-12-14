@@ -38,7 +38,7 @@ int main(void) {
     r.placed = -1;
     CHECK(rkRackTilesPlaced(&r, 0) == -1);
 
-    // play only when the whole rack goes down (going out), else draw
+    // after the first meld: play only when the whole rack goes down (going out)
     CHECK(rkTurnChoice(0, 5, 0, 0, 30) == RK_TURN_DRAW);      // nothing to place
     CHECK(rkTurnChoice(-1, 5, 0, 0, 30) == RK_TURN_DRAW);     // infeasible
     CHECK(rkTurnChoice(3, 5, 0, 30, 30) == RK_TURN_DRAW);     // some but not all
@@ -46,6 +46,11 @@ int main(void) {
     CHECK(rkTurnChoice(5, 5, 0, 6, 30) == RK_TURN_PLAY);      // all, after first meld
     CHECK(rkTurnChoice(5, 5, 1, 29, 30) == RK_TURN_DRAW);     // all, first meld short of 30
     CHECK(rkTurnChoice(5, 5, 1, 30, 30) == RK_TURN_PLAY);
+    // before the first meld: any 30-point meld is played, rack left over or not
+    CHECK(rkTurnChoice(3, 14, 1, 35, 30) == RK_TURN_PLAY);
+    CHECK(rkTurnChoice(3, 14, 1, 29, 30) == RK_TURN_DRAW);
+    CHECK(rkTurnChoice(0, 14, 1, 0, 30) == RK_TURN_DRAW);     // nothing to meld
+    CHECK(rkTurnChoice(-1, 14, 1, 40, 30) == RK_TURN_DRAW);   // infeasible
     CHECK(rkTurnChoice(0, 0, 0, 0, 30) == RK_TURN_DRAW);      // rack unreadable / empty
     CHECK(rkTurnChoice(6, 5, 0, 30, 30) == RK_TURN_DRAW);     // miscount: never play
 
@@ -58,7 +63,8 @@ int main(void) {
         rack[1][1] = rack[3][5] = 1;                               // + 2 loose tiles
         int placed = rk_solve_ex(board, rack, 0, 0, &res);
         CHECK(placed == 3 && rkResultPoints(&res) == 33);
-        CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 5, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_DRAW);
+        // first meld of 33 is played though 2 tiles stay on the rack
+        CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 5, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
         CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 5, 0, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_DRAW);
         memset(rack, 0, sizeof rack);
         rack[2][10] = rack[2][11] = rack[2][12] = 1;               // red 10-11-12 alone: goes out
@@ -76,6 +82,46 @@ int main(void) {
         CHECK(placed == 2 && (rkResultPoints(&res) == 27 || rkResultPoints(&res) == 30));
         CHECK(rkRackTilesPlaced(&res, 0) == 3);
         CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 3, 0, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+    }
+
+    // first-meld floor: retry without low numbers until 30 points
+    {
+        int rack[NCOL][NNUM + 1];
+        static RKResult res;
+        memset(rack, 0, sizeof rack);
+        rack[2][10] = rack[2][11] = rack[2][12] = 1;               // red 10-11-12 = 33
+        CHECK(rkFirstMeldFloor(rack, 0, RK_MIN_FIRST_MELD, &res) == 1);
+        memset(rack, 0, sizeof rack);
+        rack[2][8] = rack[2][9] = rack[2][10] = 1;                 // red 8-9-10 = 27, or
+        rack[0][10] = rack[1][10] = 1;                             // the 10s group = 30
+        int f = rkFirstMeldFloor(rack, 0, RK_MIN_FIRST_MELD, &res);
+        CHECK(f == 1 || f == 9);
+        CHECK(res.placed == 3 && rkResultPoints(&res) == 30);
+        CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 5, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+        memset(rack, 0, sizeof rack);
+        rack[0][1] = rack[0][2] = rack[0][3] = 1;                  // black 1-2-3: 6 points
+        rack[1][7] = rack[3][13] = 1;
+        CHECK(rkFirstMeldFloor(rack, 0, RK_MIN_FIRST_MELD, &res) == 0);
+        memset(rack, 0, sizeof rack);
+        rack[0][1] = rack[0][2] = rack[0][3] = 1;                  // black 1-2-3 (6) and
+        rack[1][9] = rack[1][10] = 1;                              // blue 9-10 + joker = 30
+        f = rkFirstMeldFloor(rack, 1, RK_MIN_FIRST_MELD, &res);
+        CHECK(f >= 1 && rkResultPoints(&res) >= 30);
+        // the joker goes to red 1-?-3-4 (10 points) in the plain solve, but the
+        // 11s group (blue 11, black 11, joker) makes 33: the floor finds it
+        memset(rack, 0, sizeof rack);
+        rack[1][11] = rack[3][11] = 1;
+        rack[2][1] = rack[2][3] = rack[2][4] = 1;
+        {
+            int b0[NCOL][NNUM + 1]; memset(b0, 0, sizeof b0);
+            rk_solve_ex(b0, rack, 0, 1, &res);
+            CHECK(rkResultPoints(&res) < 30);
+        }
+        CHECK(rkFirstMeldFloor(rack, 1, RK_MIN_FIRST_MELD, &res) == 2);
+        CHECK(rkResultPoints(&res) >= 30);
+        CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 6, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+        memset(rack, 0, sizeof rack);
+        CHECK(rkFirstMeldFloor(rack, 2, RK_MIN_FIRST_MELD, &res) == 0);   // jokers alone
     }
 
     RKTurn t; memset(&t, 0, sizeof t);
