@@ -53,13 +53,6 @@ static int lo[NCOL][NNUM + 1];    // must-use (board) count per colour/number
 static int hi[NCOL][NNUM + 1];    // available (board+rack) count
 static int jokLo, jokHi;          // joker must-use / available
 
-// Packed colour state: colour 0 is the most significant base-10 digit.
-static long packColors(int idx[NCOL]) {
-    long p = 0;
-    for (int k = 0; k < NCOL; k++) p = p * RK_NTRI + idx[k];
-    return p;
-}
-
 // Minimum jokers needed to place exactly gc[k] real tiles of each colour at one
 // number as valid groups (each group: >=3 tiles, distinct colours or jokers,
 // a colour appears at most once per group). Returns -1 if impossible within
@@ -93,12 +86,14 @@ static int groupsMinJokers(int gc[NCOL], int jokBudget) {
 }
 
 // ================= Forward search (exact, memoised) =================
+// Packed colour state pc: the four triple indices as base-10 digits, colour 0 most
+// significant (pc = t0*1000 + t1*100 + t2*10 + t3).
 // memo: one unsigned per state (i, packed colours, jokers used), stamped with the
 // generation gGen of the rk_solve call that wrote it: entry = gGen<<8 | v, where
 // v = best real tiles from number i onward (0..254) or 255 for infeasible (NEG).
 // An entry whose stamp != gGen is "not computed" for this call. Every value stored
 // here is exact: searches cut off by a caller's alpha store their bound in gUb, never
-// here. Read values through solve()/solveK(), which compute missing ones on demand.
+// here. Read values through solveK()/solveA(), which compute missing ones on demand.
 #define RK_JSTATIC 2              // static memo covers jokHi <= 2 (real games)
 #define RK_NEEDMAX 4              // groupsMinJokers never exceeds 4
 #define RK_MEMO_IDX(i, pc, j) ((((size_t)((i) - 1) * RK_NPC) + (size_t)(pc)) * (size_t)gJS + (size_t)(j))
@@ -249,16 +244,22 @@ static void rkUnit(int i, int k, int t) {
     }
 }
 
+// Set to 1 only once rk_solve_ex has stored a complete result for the instance that
+// the current setup describes; cleared by every setup that is not a repeat.
+static int gResCacheOK;
+
 // Per-call setup from lo/hi/jokLo/jokHi: bound inputs, memo selection, new stamp.
-// Returns 0 on success, -1 if memory for an oversized joker count is unavailable.
+// Returns 0 after a fresh setup, 1 if the instance equals the previous successful
+// setup (nothing done), -1 if memory for an oversized joker count is unavailable.
 static int rkSetup(void) {
     // Same instance as the previous call (the 2 Hz overlay usually is): everything
     // computed for it, memo included, is still valid.
     static int pLo[NCOL][NNUM + 1], pHi[NCOL][NNUM + 1], pJokLo = -1, pJokHi = -1;
     if (gGen != 0 && jokLo == pJokLo && jokHi == pJokHi &&
         !memcmp(lo, pLo, sizeof(lo)) && !memcmp(hi, pHi, sizeof(hi)))
-        return 0;
+        return 1;
     pJokLo = pJokHi = -1;            // invalid until this setup succeeds
+    gResCacheOK = 0;                 // a cached result belongs to the previous instance
     buildTables();
     gJBMax = RK_JIDX(jokHi);
     for (int i = 1; i <= NNUM; i++) {
@@ -404,186 +405,289 @@ done:
 
 static int solveK(int i, int pc, int j) { return solveA(i, pc, j, -1); }
 
-// Same as above with unpacked colour state (used by reconstruction).
-static int solve(int i, int cidx[NCOL], int jokUsed) {
-    return solveK(i, (int)packColors(cidx), jokUsed);
-}
+// ================= Result API =================
+// rk_solve_ex() returns the arrangement as plain data; rk_solve() renders the same
+// data as text. Field meanings:
+//   RKTile  color : 0..3 (Black, Blue, Red, Yellow). A joker inside a RUN carries the
+//                   run's colour; a joker inside a GROUP has color -1.
+//           num   : 1..13. A joker carries the number it stands in for (in a group,
+//                   the group's number).
+//           joker : 1 for a joker, 0 for a numbered tile.
+//   RKSet   kind  : RK_SET_RUN or RK_SET_GROUP.
+//           n     : tiles in t[], 3..13 (a run lists its numbers ascending with jokers
+//                   in place; a group lists its real colours ascending, then jokers).
+//           color : the run's colour, -1 for a group.
+//           num   : the group's number, or the run's first number.
+//   RKResult placed: rack tiles placed (= nPlace), or -1 if the board cannot be arranged
+//                   (then nSets == nPlace == 0).
+//           sets[] : in the order rk_solve() prints the set lines.
+//           place[]: the rack tiles to play, colour ascending then number ascending,
+//                   one entry per copy: the order of placeBuf. Jokers are not listed
+//                   (as in placeBuf); rack jokers used = jokers in sets - jokerBoard.
+// Capacities: groups are at most 2 per number (26); a run occupies one of a colour's
+// MAXRUN = 2 run slots at >= 3 consecutive numbers, so a colour has at most 2*13/3 = 8
+// runs (32 in all): at most 58 sets <= RK_MAX_SETS. A (colour, number) supplies at most
+// MAXRUN run tiles plus 2 group tiles, so at most RK_MAX_PLACE tiles come from the rack.
+// The writers also bound-check both arrays.
+#define RK_SET_RUN   0
+#define RK_SET_GROUP 1
+#define RK_MAX_SETS  64
+#define RK_MAX_PLACE ((MAXRUN + 2) * NCOL * NNUM)
+typedef struct { signed char color; unsigned char num; unsigned char joker; } RKTile;
+typedef struct { unsigned char kind; unsigned char n; signed char color; unsigned char num;
+                 RKTile t[NNUM]; } RKSet;
+typedef struct { int placed;
+                 int nSets;  RKSet sets[RK_MAX_SETS];
+                 int nPlace; RKTile place[RK_MAX_PLACE]; } RKResult;
 
-// ================= Reconstruction =================
-// Replays the optimal DP path, rebuilding the actual sets. Open runs are tracked
-// per colour; groups are rebuilt per number from the chosen gc[] vector.
 static const char *CNAME[NCOL] = { "Black", "Blue", "Red", "Yellow" };
 
-typedef struct { int color, start, len, jokerAt[NNUM + 2], nj; } Run;
-static Run openR[NCOL][8]; static int nOpen[NCOL];
-static char setsOut[8000]; static int setsLen;
+// ================= Reconstruction =================
+// Replays the optimal DP path number by number. At each number it picks the FIRST
+// decision, in the original enumeration order, whose value equals the remaining optimum
+// T: per-colour run options in gRaw order (colour 0 outermost), then the group vector
+// gc[0..3] ascending with gc[3] innermost. Only provably non-matching candidates are
+// skipped, so the choice is identical to an exhaustive scan:
+//  - a colour option whose bound (rkRawBnd) plus the remaining colours' bounds (gV) is < T
+//    cannot lead to any match (bounds are valid upper bounds; -1 = infeasible);
+//  - at a leaf (all run options fixed) the child state depends only on the group
+//    joker need, so a gc matches iff gsum(gc) + child(need) == T - rr. Since no gc
+//    exceeds the optimum, child(need) <= T - rr - gBestG[need], and a gc matches iff
+//    gsum == gBestG[need] and child(need) == T - rr - gBestG[need]; the latter is
+//    tested once per need with an alpha-bounded solveA. The gc loop then returns the
+//    first gc satisfying that, which is the first match of the exhaustive scan.
+typedef struct { int start, len, nj; int jokerAt[NNUM + 2]; } Run;
+#define RK_OPENCAP 8
+static Run openR[NCOL][RK_OPENCAP]; static int nOpen[NCOL];
 static int realUsed[NCOL][NNUM + 1];
 
-static void emitRun(Run *r) {
-    int p = setsLen;
-    p += sprintf(setsOut + p, "  RUN %s:", CNAME[r->color]);
-    for (int n = r->start; n < r->start + r->len; n++) {
-        int isJ = 0; for (int j = 0; j < r->nj; j++) if (r->jokerAt[j] == n) isJ = 1;
-        p += sprintf(setsOut + p, " %s", isJ ? "J" : "");
-        if (!isJ) p += sprintf(setsOut + p, "%d", n);
-    }
-    p += sprintf(setsOut + p, "\n");
-    setsLen = p;
-}
+typedef struct {
+    int i, T;
+    const int *t;                       // entering triple per colour
+    const RkRaw *raw[NCOL]; int nraw[NCOL];
+    const RkRaw *pick[NCOL];            // chosen run option per colour
+    int gc[NCOL], need;                 // chosen group vector and its joker need
+} RkCh;
 
-// Choose the optimal decision at (i,cidx,jok): fills per-colour realRun,c3,nw and
-// gc[], and the next state; returns 1 on success.
-static int chooseDecision(int i, int cidx[NCOL], int jok,
-                          int realRunO[NCOL], int c3O[NCOL], int nwO[NCOL],
-                          int gcO[NCOL], int nextIdxO[NCOL]) {
-    int target = solve(i, cidx, jok);
-    // enumerate per-colour run decisions (recursive) then groups; match target.
-    int rr[NCOL], c3[NCOL], nw[NCOL], nextIdx[NCOL];
-    // simple nested recursion via explicit stack over colours
-    // (counts tiny; brute force)
-    int stackk = 0; (void)stackk;
-    // We do a plain recursive lambda-like via function pointer is messy in C; unroll with recursion helper:
-    // Implement with a manual recursion using an inner function emulation:
-    // Instead, do exhaustive loops bounded by MAXRUN per colour.
-    // For clarity, recurse:
-    // ---- inline recursion ----
-    // We'll use a small explicit recursion through an array of states.
-    // Colour 0..3, for each try (c3,nw,realRun).
-    // Use goto-free nested loops via recursion function below.
-    extern int _chooseRec(int, int, int[NCOL], int, int[NCOL], int[NCOL], int[NCOL],
-                          int[NCOL], int[NCOL], int, int, int);
-    return _chooseRec(i, 0, cidx, jok, realRunO, c3O, nwO, gcO, nextIdxO, 0, 0, target);
-}
-
-int _chooseRec(int i, int k, int cidx[NCOL], int jok,
-               int realRunO[NCOL], int c3O[NCOL], int nwO[NCOL], int gcO[NCOL],
-               int nextIdxO[NCOL], int realRunSum, int jokRunSum, int target) {
-    if (k == NCOL) {
-        int jokLeft = jokHi - jok - jokRunSum;
-        int floorc[NCOL], availc[NCOL];
-        for (int c = 0; c < NCOL; c++) {
-            int rrk = realRunO[c];
-            floorc[c] = lo[c][i] - rrk; if (floorc[c] < 0) floorc[c] = 0;
-            availc[c] = hi[c][i] - rrk; if (availc[c] > 2) availc[c] = 2;
-            if (floorc[c] > availc[c]) return 0;
+static int rkChooseLeaf(RkCh *c, int jl, int rr, int nk, int combo) {
+    const int T2 = c->T - rr, i = c->i, base = jokHi - jl;
+    const signed char *bg = gBestG[combo];
+    const int nmax = jl < RK_NEEDMAX ? jl : RK_NEEDMAX;
+    int okm = 0;
+    for (int need = 0; need <= nmax; need++) {
+        const int g = bg[need];
+        if (g < 0) continue;
+        const int cx = RK_JIDX(jl - need);
+        int cb = 0, bad = 0;
+        for (int k = 0; k < NCOL; k++) {
+            int v = gV[i + 1][k][c->pick[k]->nt][cx];
+            if (v < 0) { bad = 1; break; }
+            cb += v;
         }
-        int gc[NCOL];
-        for (gc[0] = floorc[0]; gc[0] <= availc[0]; gc[0]++)
-        for (gc[1] = floorc[1]; gc[1] <= availc[1]; gc[1]++)
-        for (gc[2] = floorc[2]; gc[2] <= availc[2]; gc[2]++)
-        for (gc[3] = floorc[3]; gc[3] <= availc[3]; gc[3]++) {
-            int jNeed = groupsMinJokers(gc, jokLeft);
-            if (jNeed < 0) continue;
-            int gsum = gc[0]+gc[1]+gc[2]+gc[3];
-            int nx = solve(i + 1, nextIdxO, jok + jokRunSum + jNeed);
-            if (nx <= NEG) continue;
-            if (realRunSum + gsum + nx == target) {
-                for (int c = 0; c < NCOL; c++) gcO[c] = gc[c];
-                return 1;
-            }
-        }
-        return 0;
+        if (bad || g + cb < T2) continue;
+        const int want = T2 - g;            // the child value a match needs (its maximum)
+        if (want < 0) continue;
+        if (solveA(i + 1, nk, base + need, want - 1) == want) okm |= 1 << need;
     }
-    int x1 = gTri[cidx[k]][0], x2 = gTri[cidx[k]][1], x3 = gTri[cidx[k]][2];
-    for (int c3 = 0; c3 <= x3; c3++)
-    for (int nw = 0; x1 + x2 + c3 + nw <= MAXRUN; nw++) {
-        int slots = x1 + x2 + c3 + nw;
-        for (int realRun = 0; realRun <= slots && realRun <= hi[k][i]; realRun++) {
-            int jokRun = slots - realRun;
-            if (jok + jokRunSum + jokRun > jokHi) continue;
-            int nx1 = nw, nx2 = x1, nx3 = x2 + c3;
-            if (nx1 + nx2 + nx3 > MAXRUN) continue;
-            int idx = gTriIdx[nx1][nx2][nx3]; if (idx < 0) continue;
-            realRunO[k] = realRun; c3O[k] = c3; nwO[k] = nw; nextIdxO[k] = idx;
-            if (_chooseRec(i, k + 1, cidx, jok, realRunO, c3O, nwO, gcO, nextIdxO,
-                           realRunSum + realRun, jokRunSum + jokRun, target))
-                return 1;
-        }
+    if (!okm) return 0;
+    int f[NCOL], a[NCOL], gc[NCOL];
+    for (int k = 0; k < NCOL; k++) { f[k] = gFaF[c->pick[k]->fa]; a[k] = gFaA[c->pick[k]->fa]; }
+    for (gc[0] = f[0]; gc[0] <= a[0]; gc[0]++)
+    for (gc[1] = f[1]; gc[1] <= a[1]; gc[1]++)
+    for (gc[2] = f[2]; gc[2] <= a[2]; gc[2]++)
+    for (gc[3] = f[3]; gc[3] <= a[3]; gc[3]++) {
+        const int need = groupsMinJokers(gc, jl);
+        if (need < 0 || !((okm >> need) & 1)) continue;
+        if (gc[0] + gc[1] + gc[2] + gc[3] != bg[need]) continue;
+        for (int k = 0; k < NCOL; k++) c->gc[k] = gc[k];
+        c->need = need;
+        return 1;
     }
     return 0;
 }
 
-// rebuild groups at number i from gc[] and emit; returns jokers used.
-static int emitGroups(int i, int gc[NCOL]) {
-    int mx = 0, c1 = 0, c2 = 0;
-    for (int k = 0; k < NCOL; k++) { if (gc[k] > mx) mx = gc[k]; if (gc[k]==1) c1++; else if (gc[k]==2) c2++; }
-    if (mx == 0) return 0;
-    // Build up to `mx` groups. Colour with gc=2 -> both groups; gc=1 -> one group.
-    int G = mx; int jok = 0;
-    // assign gc=1 colours to balance (greedy: fill group 0 first then 1)
-    int grp[2][NCOL]; int gsz[2] = {0,0};
-    for (int g = 0; g < 2; g++) for (int k = 0; k < NCOL; k++) grp[g][k] = 0;
-    for (int k = 0; k < NCOL; k++) {
-        if (gc[k] == 2) { grp[0][k] = 1; grp[1][k] = 1; gsz[0]++; gsz[1]++; }
+// RkOpt.bnd of raw option o of unit (i, k, *) at joker index jb, recomputed exactly as
+// rkUnit does (gOpt is bound-sorted, so it cannot be indexed in raw order); -1 if the
+// option is infeasible.
+static int rkRawBnd(int i, int k, const RkRaw *o, int jb) {
+    const int *needG = gNeedG[i][k];
+    if (o->jr + needG[o->fl] > jokHi) return -1;
+    if (gUnitGen[i + 1][k][o->nt] != gGen) rkUnit(i + 1, k, o->nt);
+    const short *cv = gV[i + 1][k][o->nt];
+    int bnd = -1;
+    for (int g = o->fl; g <= o->av; g++) {
+        int cj;
+        if (jb == 3) cj = 3;
+        else { cj = jb - o->jr - needG[g]; if (cj < 0) continue; }
+        const int child = cv[cj];
+        if (child >= 0 && o->rr + g + child > bnd) bnd = o->rr + g + child;
     }
+    return bnd;
+}
+
+// Colour k's run option, given jl jokers left and bsum = bounds of colours < k.
+static int rkChooseRec(RkCh *c, int k, int jl, int bsum, int rr, int nk, int combo) {
+    if (k == NCOL) return rkChooseLeaf(c, jl, rr, nk, combo);
+    const int i = c->i;
+    for (int r = 0; r < c->nraw[k]; r++) {
+        const RkRaw *o = &c->raw[k][r];
+        if (o->jr > jl) continue;
+        const int b = rkRawBnd(i, k, o, RK_JIDX(jl));
+        if (b < 0) continue;
+        int rest = 0;                       // colours after k, with at most jl - jr jokers
+        const int jx2 = RK_JIDX(jl - o->jr);
+        for (int m = k + 1; m < NCOL; m++) rest += gV[i][m][c->t[m]][jx2];
+        if (bsum + b + rest < c->T) continue;
+        c->pick[k] = o;
+        if (rkChooseRec(c, k + 1, jl - o->jr, bsum + b, rr + o->rr,
+                        nk + o->nt * gPlace[k], combo * 6 + o->fa))
+            return 1;
+    }
+    return 0;
+}
+
+static int rkAddSet(RKResult *out, int kind, int color, int num) {
+    if (out->nSets >= RK_MAX_SETS) return 0;
+    RKSet *s = &out->sets[out->nSets++];
+    s->kind = (unsigned char)kind; s->n = 0;
+    s->color = (signed char)color; s->num = (unsigned char)num;
+    return 1;
+}
+
+static void rkAddTile(RKSet *s, int color, int num, int joker) {
+    if (s->n >= NNUM) return;
+    RKTile *x = &s->t[s->n++];
+    x->color = (signed char)color; x->num = (unsigned char)num; x->joker = (unsigned char)joker;
+}
+
+static int emitRun(RKResult *out, int color, const Run *r) {
+    if (!rkAddSet(out, RK_SET_RUN, color, r->start)) return 0;
+    RKSet *s = &out->sets[out->nSets - 1];
+    for (int n = r->start; n < r->start + r->len; n++) {
+        int isJ = 0; for (int j = 0; j < r->nj; j++) if (r->jokerAt[j] == n) isJ = 1;
+        rkAddTile(s, color, n, isJ);
+    }
+    return 1;
+}
+
+// Rebuild the groups at number i from gc[]; returns jokers used, or -1 on overflow.
+static int emitGroups(RKResult *out, int i, const int gc[NCOL]) {
+    int mx = 0;
+    for (int k = 0; k < NCOL; k++) if (gc[k] > mx) mx = gc[k];
+    if (mx == 0) return 0;
+    // Colour with gc=2 -> both groups; gc=1 -> the smaller group (ties: group 0).
+    int G = mx, jok = 0;
+    int grp[2][NCOL], gsz[2] = { 0, 0 };
+    for (int g = 0; g < 2; g++) for (int k = 0; k < NCOL; k++) grp[g][k] = 0;
+    for (int k = 0; k < NCOL; k++)
+        if (gc[k] == 2) { grp[0][k] = 1; grp[1][k] = 1; gsz[0]++; gsz[1]++; }
     for (int k = 0; k < NCOL; k++) if (gc[k] == 1) {
         int g = (G == 1) ? 0 : (gsz[0] <= gsz[1] ? 0 : 1);
         grp[g][k] = 1; gsz[g]++;
     }
     for (int g = 0; g < G; g++) {
         int need = gsz[g] < 3 ? 3 - gsz[g] : 0; jok += need;
-        int p = setsLen; p += sprintf(setsOut + p, "  GROUP %d:", i);
-        for (int k = 0; k < NCOL; k++) if (grp[g][k]) p += sprintf(setsOut + p, " %s", CNAME[k]);
-        for (int j = 0; j < need; j++) p += sprintf(setsOut + p, " J");
-        p += sprintf(setsOut + p, "\n"); setsLen = p;
+        if (!rkAddSet(out, RK_SET_GROUP, -1, i)) return -1;
+        RKSet *s = &out->sets[out->nSets - 1];
+        for (int k = 0; k < NCOL; k++) if (grp[g][k]) rkAddTile(s, k, i, 0);
+        for (int j = 0; j < need; j++) rkAddTile(s, -1, i, 1);
     }
     return jok;
 }
 
-static void reconstruct(void) {
-    memset(nOpen, 0, sizeof(nOpen)); setsLen = 0; memset(realUsed, 0, sizeof(realUsed));
-    int cidx[NCOL] = {0,0,0,0}; int jok = 0;
-    for (int i = 1; i <= NNUM; i++) {
-        int realRun[NCOL], c3[NCOL], nw[NCOL], gc[NCOL], nextIdx[NCOL];
-        for (int k=0;k<NCOL;k++){realRun[k]=c3[k]=nw[k]=gc[k]=0;nextIdx[k]=0;}
-        if (!chooseDecision(i, cidx, jok, realRun, c3, nw, gc, nextIdx)) {
-            sprintf(setsOut + setsLen, "  (trace failed at %d)\n", i); return;
-        }
-        int jokRunStep = 0;
+// Fill out->sets and out->place along the optimal path of value best (exact). Returns
+// 0 on success, or the number where no decision matched (cannot happen while values
+// are exact; then sets holds what was built so far and place the tiles used so far).
+// Does not touch out->placed.
+static int rkRecon(int best, RKResult *out) {
+    memset(nOpen, 0, sizeof(nOpen)); memset(realUsed, 0, sizeof(realUsed));
+    out->nSets = 0; out->nPlace = 0;
+    int t[NCOL] = { 0, 0, 0, 0 }; int jok = 0, T = best, fail = 0;
+    for (int i = 1; i <= NNUM && !fail; i++) {
+        RkCh c;
+        c.i = i; c.T = T; c.t = t;
         for (int k = 0; k < NCOL; k++) {
-            // classify open runs by length
-            // continue all len1,len2; c3 of len>=3; close rest; start nw new.
-            // rebuild open list
-            Run keep[8]; int nk = 0;
-            int cont3 = c3[k];
+            if (gUnitGen[i][k][t[k]] != gGen) rkUnit(i, k, t[k]);
+            const int h = hi[k][i], l = lo[k][i];
+            const int hc = h < 4 ? h : 4, lc = l < 0 ? 0 : (l < 5 ? l : 5);
+            c.raw[k] = h >= 0 ? gRaw[t[k]][hc][lc] : NULL;
+            c.nraw[k] = h >= 0 ? gRawN[t[k]][hc][lc] : 0;
+        }
+        if (jok > jokHi || !rkChooseRec(&c, 0, jokHi - jok, 0, 0, 0, 0)) { fail = i; break; }
+        int jokRunStep = 0, rrSum = 0, gsum = 0;
+        for (int k = 0; k < NCOL; k++) {
+            const RkRaw *o = c.pick[k];
+            const int x2 = gTri[t[k]][1];
+            const int nw = gTri[o->nt][0], c3 = gTri[o->nt][2] - x2;
+            // continue all len1,len2; c3 of len>=3; close the rest; start nw new.
+            Run keep[RK_OPENCAP]; int nk = 0, cont3 = c3;
             for (int idx = 0; idx < nOpen[k]; idx++) {
                 Run *r = &openR[k][idx];
-                int len = i - r->start; // tiles so far (covers start..i-1)
-                if (len == 1 || len == 2) { r->len++; keep[nk++] = *r; }
-                else { // len>=3
-                    if (cont3 > 0) { r->len++; keep[nk++] = *r; cont3--; }
-                    else emitRun(r);
-                }
+                int len = i - r->start;           // tiles so far (covers start..i-1)
+                if (len == 1 || len == 2 || cont3 > 0) {
+                    if (len >= 3) cont3--;
+                    if (nk >= RK_OPENCAP) { fail = i; break; }
+                    r->len++; keep[nk++] = *r;
+                } else if (!emitRun(out, k, r)) { fail = i; break; }
             }
-            for (int s = 0; s < nw[k]; s++) { Run r; r.color=k; r.start=i; r.len=1; r.nj=0; keep[nk++]=r; }
-            // jokers among run slots: slots = x1+x2+c3+nw ; realRun real, rest joker.
-            int slots = 0; { int x1=gTri[cidx[k]][0],x2=gTri[cidx[k]][1]; slots=x1+x2+c3[k]+nw[k]; }
-            int jokRun = slots - realRun[k];
-            jokRunStep += jokRun;
-            // mark jokers on the last jokRun kept runs' position i
-            for (int t = 0; t < jokRun && t < nk; t++) {
-                Run *r = &keep[nk-1-t]; if (r->nj < NNUM) r->jokerAt[r->nj++] = i;
+            for (int s = 0; s < nw && !fail; s++) {
+                if (nk >= RK_OPENCAP) { fail = i; break; }
+                Run r; r.start = i; r.len = 1; r.nj = 0; keep[nk++] = r;
             }
-            memcpy(openR[k], keep, sizeof(Run)*nk); nOpen[k] = nk;
-            realUsed[k][i] += realRun[k];
+            if (fail) break;
+            // jokers among run slots: the last jokRun kept runs take a joker at i.
+            const int jokRun = o->jr;
+            jokRunStep += jokRun; rrSum += o->rr;
+            for (int q = 0; q < jokRun && q < nk; q++) {
+                Run *r = &keep[nk - 1 - q]; if (r->nj < NNUM) r->jokerAt[r->nj++] = i;
+            }
+            memcpy(openR[k], keep, sizeof(Run) * (size_t)nk); nOpen[k] = nk;
+            realUsed[k][i] += o->rr;
         }
-        int jokGrp = emitGroups(i, gc);
-        for (int k=0;k<NCOL;k++) realUsed[k][i] += gc[k];
+        if (fail) break;
+        const int jokGrp = emitGroups(out, i, c.gc);
+        if (jokGrp < 0) { fail = i; break; }
+        for (int k = 0; k < NCOL; k++) { realUsed[k][i] += c.gc[k]; gsum += c.gc[k]; }
         jok += jokRunStep + jokGrp;
-        for (int k=0;k<NCOL;k++) cidx[k]=nextIdx[k];
+        int nkey = 0;
+        for (int k = 0; k < NCOL; k++) { t[k] = c.pick[k]->nt; nkey += t[k] * gPlace[k]; }
+        // The chosen child's value is T - rr - gsum when it was entered with the joker
+        // count the decision assumed; otherwise ask for it.
+        if (jokGrp == c.need) T -= rrSum + gsum;
+        else T = (i < NNUM && jok <= jokHi) ? solveK(i + 1, nkey, jok) : 0;  // jok > jokHi fails next step
     }
-    for (int k = 0; k < NCOL; k++) for (int idx = 0; idx < nOpen[k]; idx++) emitRun(&openR[k][idx]);
+    if (!fail)
+        for (int k = 0; k < NCOL && !fail; k++)
+            for (int idx = 0; idx < nOpen[k]; idx++)
+                if (!emitRun(out, k, &openR[k][idx])) { fail = NNUM + 1; break; }
+    for (int k = 0; k < NCOL; k++) for (int n = 1; n <= NNUM; n++) {
+        int add = realUsed[k][n] - lo[k][n];
+        for (int x = 0; x < add && out->nPlace < RK_MAX_PLACE; x++) {
+            RKTile *p = &out->place[out->nPlace++];
+            p->color = (signed char)k; p->num = (unsigned char)n; p->joker = 0;
+        }
+    }
+    return fail;
 }
 
-
-// ============ Reusable entry point ============
+// ============ Reusable entry points ============
 // Inputs: board[c][n] (must-use counts), rackAvail[c][n] EXTRA rack copies,
 // jokerBoard (must place), jokerRack (extra). c in 0..3, n in 1..13.
-// Fills placeBuf ("Black: 1 3 ...") and setsBuf (arrangement). Returns rack tiles
-// placed, or -1 if the board can't be validly arranged.
-static int rk_solve(int board[NCOL][NNUM + 1], int rackAvail[NCOL][NNUM + 1],
-                    int jokerBoard, int jokerRack,
-                    char *placeBuf, int placeCap, char *setsBuf, int setsCap) {
+//
+// rk_solve_ex: fills *out (see "Result API" above) and returns out->placed: rack tiles
+// placed, or -1 if the board can't be validly arranged (also returned, with an empty
+// result, if memory for >2 jokers cannot be allocated or the defensive reconstruction
+// check fails). *out is owned by the caller and is a full copy; nothing in it points
+// into solver state. Does no text formatting.
+// Caching: when the inputs equal the previous call's (rk_solve or rk_solve_ex), the
+// previous complete result is returned without solving. The solver keeps static state:
+// call it from one thread at a time (the tweak uses the main thread only).
+static RKResult gRes;     // the last complete result; valid while gResCacheOK
+
+static void rkResEmpty(RKResult *r) { r->placed = -1; r->nSets = 0; r->nPlace = 0; }
+
+static const RKResult *rkSolveCore(int board[NCOL][NNUM + 1], int rackAvail[NCOL][NNUM + 1],
+                                   int jokerBoard, int jokerRack) {
     memset(lo, 0, sizeof(lo)); memset(hi, 0, sizeof(hi));
     for (int c = 0; c < NCOL; c++) for (int n = 1; n <= NNUM; n++) {
         lo[c][n] = board[c][n];
@@ -592,39 +696,98 @@ static int rk_solve(int board[NCOL][NNUM + 1], int rackAvail[NCOL][NNUM + 1],
     jokLo = jokerBoard; jokHi = jokerBoard + jokerRack;
     gBoardNumbered = 0;
     for (int c = 0; c < NCOL; c++) for (int n = 1; n <= NNUM; n++) gBoardNumbered += lo[c][n];
-    if (rkSetup() != 0) { if (setsBuf && setsCap) setsBuf[0] = 0; if (placeBuf && placeCap) placeBuf[0] = 0; return -1; }
-    int start[NCOL] = {0,0,0,0};
-    int best = solve(1, start, 0);
-    int ret;
-    if (best <= NEG) { ret = -1; if (setsBuf && setsCap) setsBuf[0] = 0; if (placeBuf && placeCap) placeBuf[0] = 0; }
-    else {
-        reconstruct();
-        if (setsBuf && setsCap) { int n = setsLen < setsCap - 1 ? setsLen : setsCap - 1; memcpy(setsBuf, setsOut, n); setsBuf[n] = 0; }
-        if (placeBuf && placeCap) {
-            int p = 0;
-            for (int c = 0; c < NCOL; c++) {
-                int any = 0;
-                for (int n = 1; n <= NNUM; n++) {
-                    int add = realUsed[c][n] - lo[c][n];
-                    for (int x = 0; x < add && p < placeCap - 8; x++) {
-                        if (!any) { p += snprintf(placeBuf + p, placeCap - p, "%s:", CNAME[c]); any = 1; }
-                        p += snprintf(placeBuf + p, placeCap - p, " %d", n);
-                    }
-                }
-                if (any && p < placeCap - 2) p += snprintf(placeBuf + p, placeCap - p, "\n");
-            }
-            placeBuf[p] = 0;
-        }
-        ret = best - gBoardNumbered;
+    const int su = rkSetup();
+    if (su < 0) { gResCacheOK = 0; rkResEmpty(&gRes); return &gRes; }
+    if (su == 1 && gResCacheOK) return &gRes;     // same instance, result already built
+    gResCacheOK = 0;
+    const int best = solveK(1, 0, 0);
+    if (best <= NEG) rkResEmpty(&gRes);
+    else if (rkRecon(best, &gRes) != 0) { rkResEmpty(&gRes); return &gRes; }  // not cached
+    else gRes.placed = best - gBoardNumbered;
+    gResCacheOK = 1;
+    return &gRes;
+}
+
+static int rk_solve_ex(int board[NCOL][NNUM + 1], int rackAvail[NCOL][NNUM + 1],
+                       int jokerBoard, int jokerRack, RKResult *out) {
+    const RKResult *r = rkSolveCore(board, rackAvail, jokerBoard, jokerRack);
+    if (out && out != r) {   // copy only the used parts
+        out->placed = r->placed; out->nSets = r->nSets; out->nPlace = r->nPlace;
+        memcpy(out->sets, r->sets, sizeof(RKSet) * (size_t)r->nSets);
+        memcpy(out->place, r->place, sizeof(RKTile) * (size_t)r->nPlace);
     }
-    return ret;
+    return r->placed;
+}
+
+// ---- text rendering ----
+// Writer with snprintf semantics over the whole buffer: p counts every character
+// produced, only those before cap-1 are stored.
+typedef struct { char *b; int cap, p; } RkW;
+static void rkPutc(RkW *w, char ch) { if (w->p < w->cap - 1) w->b[w->p] = ch; w->p++; }
+static void rkPuts(RkW *w, const char *s) { while (*s) rkPutc(w, *s++); }
+static void rkPutn(RkW *w, int n) {
+    char d[12]; int k = 0;
+    if (n < 0) { rkPutc(w, '-'); n = -n; }
+    do { d[k++] = (char)('0' + n % 10); n /= 10; } while (n && k < 11);
+    while (k) rkPutc(w, d[--k]);
+}
+static void rkTerm(RkW *w) { if (w->cap > 0) w->b[w->p < w->cap - 1 ? w->p : w->cap - 1] = 0; }
+
+// The set lines: "  RUN Blue: 4 5 J 7\n" / "  GROUP 9: Black Red J\n".
+static void rkRenderSets(const RKResult *r, RkW *w) {
+    for (int s = 0; s < r->nSets; s++) {
+        const RKSet *x = &r->sets[s];
+        if (x->kind == RK_SET_RUN) {
+            rkPuts(w, "  RUN "); rkPuts(w, CNAME[x->color & 3]); rkPutc(w, ':');
+            for (int q = 0; q < x->n; q++) {
+                rkPutc(w, ' ');
+                if (x->t[q].joker) rkPutc(w, 'J'); else rkPutn(w, x->t[q].num);
+            }
+        } else {
+            rkPuts(w, "  GROUP "); rkPutn(w, x->num); rkPutc(w, ':');
+            for (int q = 0; q < x->n; q++) {
+                rkPutc(w, ' ');
+                if (x->t[q].joker) rkPutc(w, 'J'); else rkPuts(w, CNAME[x->t[q].color & 3]);
+            }
+        }
+        rkPutc(w, '\n');
+    }
+}
+
+// Text form of rk_solve_ex: placeBuf gets "Black: 1 3\n..." (rack tiles to play per
+// colour), setsBuf the set lines. Either buffer may be NULL or have capacity <= 0 (then
+// it is not touched). Truncation: the place text stops adding tiles once it reaches
+// placeCap - 8 characters and adds a colour's newline only below placeCap - 2; the sets
+// text is cut to setsCap - 1 characters. Both are always NUL-terminated.
+static int rk_solve(int board[NCOL][NNUM + 1], int rackAvail[NCOL][NNUM + 1],
+                    int jokerBoard, int jokerRack,
+                    char *placeBuf, int placeCap, char *setsBuf, int setsCap) {
+    const RKResult *r = rkSolveCore(board, rackAvail, jokerBoard, jokerRack);
+    if (setsBuf && setsCap > 0) {
+        RkW w; w.b = setsBuf; w.cap = setsCap; w.p = 0;
+        rkRenderSets(r, &w); rkTerm(&w);
+    }
+    if (placeBuf && placeCap > 0) {
+        RkW w; w.b = placeBuf; w.cap = placeCap; w.p = 0;
+        int q = 0;
+        for (int c = 0; c < NCOL; c++) {
+            int any = 0;
+            for (; q < r->nPlace && r->place[q].color == c; q++) {
+                if (w.p >= placeCap - 8) continue;
+                if (!any) { rkPuts(&w, CNAME[c]); rkPutc(&w, ':'); any = 1; }
+                rkPutc(&w, ' '); rkPutn(&w, r->place[q].num);
+            }
+            if (any && w.p < placeCap - 2) rkPutc(&w, '\n');
+        }
+        rkTerm(&w);
+    }
+    return r->placed;
 }
 
 #ifdef RK_TEST_MAIN
 int main(void) {
-    // stdin: NCOL lines? We'll hardcode input via a simple format:
-    // lines "B c n" (board) or "R c n" (rack); c in 0..3, n in 1..13; "J board_count total_extra"?
-    // Simpler: "J b r" sets joker board/rack counts. EOF to solve.
+    // stdin: lines "B c n" (board) or "R c n" (rack); c in 0..3, n in 1..13;
+    // "J b r" sets joker board/rack counts. EOF to solve.
     memset(lo, 0, sizeof(lo)); memset(hi, 0, sizeof(hi)); jokLo = jokHi = 0;
     char line[64];
     while (fgets(line, sizeof(line), stdin)) {
@@ -638,29 +801,31 @@ int main(void) {
     }
     gBoardNumbered = 0;
     for (int k = 0; k < NCOL; k++) for (int n = 1; n <= NNUM; n++) gBoardNumbered += lo[k][n];
-    if (rkSetup() != 0) { printf("out of memory\n"); return 1; }
-    int start[NCOL] = {0, 0, 0, 0};
-    int best = solve(1, start, 0);
+    if (rkSetup() < 0) { printf("out of memory\n"); return 1; }
+    int best = solveK(1, 0, 0);
     if (best <= NEG) { printf("INFEASIBLE (board can't be fully arranged with these tiles)\n"); return 0; }
     int rackPlaced = best - gBoardNumbered;
     printf("max real tiles on table = %d\n", best);
     printf("board numbered tiles     = %d\n", gBoardNumbered);
     printf("=> rack tiles placed     = %d\n", rackPlaced);
 
-    reconstruct();
-    // tiles to place from rack = realUsed - board(lo), per colour/number
+    static RKResult res;
+    int fail = rkRecon(best, &res);
     printf("\nPLACE FROM RACK:\n");
-    int shown = 0;
     for (int k = 0; k < NCOL; k++) {
-        int any = 0; char buf[256]; int p = 0;
-        for (int n = 1; n <= NNUM; n++) {
-            int add = realUsed[k][n] - lo[k][n];
-            for (int x = 0; x < add; x++) { p += sprintf(buf + p, " %d", n); any = 1; shown++; }
+        int any = 0;
+        for (int q = 0; q < res.nPlace; q++) if (res.place[q].color == k) {
+            if (!any) { printf("  %s:", CNAME[k]); any = 1; }
+            printf(" %d", res.place[q].num);
         }
-        if (any) printf("  %s:%s\n", CNAME[k], buf);
+        if (any) printf("\n");
     }
-    if (!shown) printf("  (nothing to place)\n");
-    printf("\nRESULTING SETS:\n%s", setsOut);
+    if (!res.nPlace) printf("  (nothing to place)\n");
+    static char sets[8192];
+    RkW w; w.b = sets; w.cap = (int)sizeof(sets); w.p = 0;
+    rkRenderSets(&res, &w); rkTerm(&w);
+    printf("\nRESULTING SETS:\n%s", sets);
+    if (fail) printf("  (trace failed at %d)\n", fail);
     return 0;
 }
 #endif
