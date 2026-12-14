@@ -6,7 +6,7 @@
 // Rack tiles placed = (max real tiles used) - (numbered tiles already on board).
 //
 // Sets:  runs  = same colour, >=3 consecutive numbers
-//        groups= same number, >=3 distinct colours
+//        groups= same number, 3 or 4 tiles of distinct colours
 // Jokers substitute any single tile in a run or group.
 //
 // State is swept number by number (1..N). Per colour we carry how many runs end
@@ -53,36 +53,34 @@ static int lo[NCOL][NNUM + 1];    // must-use (board) count per colour/number
 static int hi[NCOL][NNUM + 1];    // available (board+rack) count
 static int jokLo, jokHi;          // joker must-use / available
 
-// Minimum jokers needed to place exactly gc[k] real tiles of each colour at one
-// number as valid groups (each group: >=3 tiles, distinct colours or jokers,
-// a colour appears at most once per group). Returns -1 if impossible within
-// jokBudget. Counts are tiny (gc[k] in 0..2).
-static int groupsMinJokers(int gc[NCOL], int jokBudget) {
-    int mx = 0, sum = 0, c1 = 0, c2 = 0;
-    for (int k = 0; k < NCOL; k++) {
-        if (gc[k] < 0 || gc[k] > 2) return -1;
-        if (gc[k] > mx) mx = gc[k];
-        sum += gc[k];
-        if (gc[k] == 1) c1++;
-        else if (gc[k] == 2) c2++;
-    }
-    if (mx == 0) return 0;                 // no groups needed
-    int need;
-    if (mx == 1) {                         // single group, popcount = sum reals
-        int size = sum;                    // distinct colours, each once
-        need = size >= 3 ? 0 : (3 - size); // fill with jokers to reach 3
-    } else {                               // mx == 2 -> two groups
-        // both groups contain the c2 colours; distribute the c1 colours to balance.
-        int best = 1000000000;
-        for (int a = 0; a <= c1; a++) {
-            int g1 = c2 + a, g2 = c2 + (c1 - a);
-            int j = (g1 >= 3 ? 0 : 3 - g1) + (g2 >= 3 ? 0 : 3 - g2);
-            if (j < best) best = j;
-        }
-        need = best;
-    }
-    if (need > jokBudget) return -1;
-    return need;
+// ---- group stage: which joker counts can join gc[k] real tiles per colour ----
+// At one number, colour k puts gc[k] (0..2) real tiles into groups. A group holds 3
+// or 4 tiles, at least one real, each real colour at most once, jokers filling the
+// rest. With G groups (max(gc) <= G <= sum(gc)), the real tiles can be spread so the
+// group sizes differ by at most 1 (deal the copies round-robin; a colour has <= G
+// copies, so it never lands twice in one group), which needs the fewest jokers,
+// rkGrpLo(G); every count up to 4G - sum then fits by topping groups up to 4 tiles.
+// The feasible joker counts are the union of [rkGrpLo(G), 4G - sum] over G; it is
+// not always an interval (4 single colours: 0 or >= 2 jokers, never 1). rkGrpLo is
+// nondecreasing in G, so the minimum count is rkGrpLo(max(gc)).
+#define RK_GMAX (2 * NCOL)            // most groups at one number (one real tile each)
+#define RK_NEEDMAX (3 * RK_GMAX)      // most group jokers at one number (3 per real tile)
+
+static int rkGrpLo(int G, int sum) {
+    const int q = sum / G, r = sum % G;   // r groups of q+1 reals, G-r groups of q
+    return r * (q + 1 < 3 ? 2 - q : 0) + (G - r) * (q < 3 ? 3 - q : 0);
+}
+
+// Bit n set iff the real tiles gc[0..3] (each 0..2) at one number can form groups
+// together with exactly n jokers. gc == 0 takes no groups: only n = 0.
+static unsigned groupsJokerMask(const int gc[NCOL]) {
+    int mx = 0, sum = 0;
+    for (int k = 0; k < NCOL; k++) { if (gc[k] > mx) mx = gc[k]; sum += gc[k]; }
+    if (sum == 0) return 1u;
+    unsigned m = 0;
+    for (int G = mx; G <= sum; G++)
+        for (int n = rkGrpLo(G, sum); n <= 4 * G - sum && n <= RK_NEEDMAX; n++) m |= 1u << n;
+    return m;
 }
 
 // ================= Forward search (exact, memoised) =================
@@ -95,7 +93,6 @@ static int groupsMinJokers(int gc[NCOL], int jokBudget) {
 // here is exact: searches cut off by a caller's alpha store their bound in gUb, never
 // here. Read values through solveK()/solveA(), which compute missing ones on demand.
 #define RK_JSTATIC 2              // static memo covers jokHi <= 2 (real games)
-#define RK_NEEDMAX 4              // groupsMinJokers never exceeds 4
 #define RK_MEMO_IDX(i, pc, j) ((((size_t)((i) - 1) * RK_NPC) + (size_t)(pc)) * (size_t)gJS + (size_t)(j))
 
 static unsigned gMemoStatic[(size_t)NNUM * RK_NPC * (RK_JSTATIC + 1)];
@@ -128,7 +125,11 @@ static unsigned char gOptN[NNUM + 1][NCOL][RK_NTRI][RK_JB];
 // (other colours' tiles are assumed always available); -1 = colour k alone cannot be
 // completed, which makes every state containing it infeasible.
 static short gV[NNUM + 2][NCOL][RK_NTRI][RK_JB];
-static signed char gBestG[6 * 6 * 6 * 6][RK_NEEDMAX + 1]; // max gsum with exactly `need` jokers, -1 none
+// gBestG[combo][need]: max gsum over the group vectors gc allowed by the four (floor,
+// avail) codes of combo that can form groups with exactly `need` jokers; -1 if none.
+static signed char gBestG[6 * 6 * 6 * 6][RK_NEEDMAX + 1];
+static unsigned gJMask[3 * 3 * 3 * 3];  // groupsJokerMask(gc), gc as base-3 digits (gc[0] high)
+#define RK_GCIDX(gc) ((((gc)[0] * 3 + (gc)[1]) * 3 + (gc)[2]) * 3 + (gc)[3])
 static unsigned char gTermOK[RK_NPC];   // all colours have x1 == x2 == 0
 static const int gPlace[NCOL] = { 1000, 100, 10, 1 };
 static const signed char gFaF[6] = { 0, 0, 0, 1, 1, 2 };  // floor of fa code
@@ -149,6 +150,12 @@ static unsigned gUnitGen[NNUM + 2][NCOL][RK_NTRI];
 static void buildTables(void) {
     if (gTablesBuilt) return;
     buildTriples();
+    {
+        int gc[NCOL];
+        for (gc[0] = 0; gc[0] <= 2; gc[0]++) for (gc[1] = 0; gc[1] <= 2; gc[1]++)
+        for (gc[2] = 0; gc[2] <= 2; gc[2]++) for (gc[3] = 0; gc[3] <= 2; gc[3]++)
+            gJMask[RK_GCIDX(gc)] = groupsJokerMask(gc);
+    }
     for (int combo = 0; combo < 6 * 6 * 6 * 6; combo++) {
         int f[NCOL], a[NCOL], cc = combo;
         for (int k = NCOL - 1; k >= 0; k--) { f[k] = gFaF[cc % 6]; a[k] = gFaA[cc % 6]; cc /= 6; }
@@ -158,10 +165,11 @@ static void buildTables(void) {
         for (gc[1] = f[1]; gc[1] <= a[1]; gc[1]++)
         for (gc[2] = f[2]; gc[2] <= a[2]; gc[2]++)
         for (gc[3] = f[3]; gc[3] <= a[3]; gc[3]++) {
-            int need = groupsMinJokers(gc, RK_NEEDMAX);
-            if (need < 0) continue;
-            int gsum = gc[0] + gc[1] + gc[2] + gc[3];
-            if (gsum > gBestG[combo][need]) gBestG[combo][need] = (signed char)gsum;
+            const unsigned m = gJMask[RK_GCIDX(gc)];
+            const int gsum = gc[0] + gc[1] + gc[2] + gc[3];
+            for (int need = 0; need <= RK_NEEDMAX; need++)
+                if (((m >> need) & 1u) && gsum > gBestG[combo][need])
+                    gBestG[combo][need] = (signed char)gsum;
         }
     }
     for (int t = 0; t < RK_NTRI; t++)
@@ -265,7 +273,9 @@ static int rkSetup(void) {
     for (int i = 1; i <= NNUM; i++) {
         // gNeedG[i][k][g]: fewest jokers any group stage at i needs if colour k puts g
         // real tiles into groups, assuming every other colour could supply min(hi,2)
-        // copies (a lower bound on the real need).
+        // copies (a lower bound on the real need). Groups may take more jokers than
+        // their fewest (groupsJokerMask), but never fewer, so bounds built on this
+        // (gV, RkOpt.bnd) stay upper bounds: fewer jokers spent leaves more for later.
         for (int k = 0; k < NCOL; k++) {
             int m1 = 0, S = 0;
             for (int c = 0; c < NCOL; c++) if (c != k) {
@@ -424,11 +434,12 @@ static int solveK(int i, int pc, int j) { return solveA(i, pc, j, -1); }
 //           place[]: the rack tiles to play, colour ascending then number ascending,
 //                   one entry per copy: the order of placeBuf. Jokers are not listed
 //                   (as in placeBuf); rack jokers used = jokers in sets - jokerBoard.
-// Capacities: groups are at most 2 per number (26); a run occupies one of a colour's
-// MAXRUN = 2 run slots at >= 3 consecutive numbers, so a colour has at most 2*13/3 = 8
-// runs (32 in all): at most 58 sets <= RK_MAX_SETS. A (colour, number) supplies at most
-// MAXRUN run tiles plus 2 group tiles, so at most RK_MAX_PLACE tiles come from the rack.
-// The writers also bound-check both arrays.
+// Capacities: every set has >= 3 tiles, so a real game's 106 tiles (two copies of each
+// numbered tile, two jokers) make at most 35 sets <= RK_MAX_SETS. (Groups at a number
+// are at most 2 unless they take extra jokers: more groups need >= 3 tiles each.) A
+// (colour, number) supplies at most MAXRUN run tiles plus 2 group tiles, so at most
+// RK_MAX_PLACE tiles come from the rack. The writers also bound-check both arrays
+// (overflow makes rk_solve_ex return an empty result).
 #define RK_SET_RUN   0
 #define RK_SET_GROUP 1
 #define RK_MAX_SETS  64
@@ -446,16 +457,18 @@ static const char *CNAME[NCOL] = { "Black", "Blue", "Red", "Yellow" };
 // Replays the optimal DP path number by number. At each number it picks the FIRST
 // decision, in the original enumeration order, whose value equals the remaining optimum
 // T: per-colour run options in gRaw order (colour 0 outermost), then the group vector
-// gc[0..3] ascending with gc[3] innermost. Only provably non-matching candidates are
-// skipped, so the choice is identical to an exhaustive scan:
+// gc[0..3] ascending with gc[3] innermost, then its group joker count `need` ascending.
+// This scan runs twice: first letting each gc take only its fewest jokers, then (only
+// if that finds nothing) any count in groupsJokerMask(gc). Only provably non-matching
+// candidates are skipped, so each pass picks what an exhaustive scan would:
 //  - a colour option whose bound (rkRawBnd) plus the remaining colours' bounds (gV) is < T
 //    cannot lead to any match (bounds are valid upper bounds; -1 = infeasible);
 //  - at a leaf (all run options fixed) the child state depends only on the group
-//    joker need, so a gc matches iff gsum(gc) + child(need) == T - rr. Since no gc
-//    exceeds the optimum, child(need) <= T - rr - gBestG[need], and a gc matches iff
-//    gsum == gBestG[need] and child(need) == T - rr - gBestG[need]; the latter is
-//    tested once per need with an alpha-bounded solveA. The gc loop then returns the
-//    first gc satisfying that, which is the first match of the exhaustive scan.
+//    joker count, so (gc, need) matches iff gsum(gc) + child(need) == T - rr. Since no
+//    gc exceeds the optimum, child(need) <= T - rr - gBestG[need], and (gc, need)
+//    matches iff gsum == gBestG[need] and child(need) == T - rr - gBestG[need]; the
+//    latter is tested once per need with an alpha-bounded solveA. The gc loop then
+//    returns the first (gc, need) satisfying that, the first match of the scan.
 typedef struct { int start, len, nj; int jokerAt[NNUM + 2]; } Run;
 #define RK_OPENCAP 8
 static Run openR[NCOL][RK_OPENCAP]; static int nOpen[NCOL];
@@ -466,14 +479,15 @@ typedef struct {
     const int *t;                       // entering triple per colour
     const RkRaw *raw[NCOL]; int nraw[NCOL];
     const RkRaw *pick[NCOL];            // chosen run option per colour
-    int gc[NCOL], need;                 // chosen group vector and its joker need
+    int gc[NCOL], need;                 // chosen group vector and its group joker count
+    int minOnly;                        // 1: a gc may only take its fewest jokers
 } RkCh;
 
 static int rkChooseLeaf(RkCh *c, int jl, int rr, int nk, int combo) {
     const int T2 = c->T - rr, i = c->i, base = jokHi - jl;
     const signed char *bg = gBestG[combo];
     const int nmax = jl < RK_NEEDMAX ? jl : RK_NEEDMAX;
-    int okm = 0;
+    unsigned okm = 0;
     for (int need = 0; need <= nmax; need++) {
         const int g = bg[need];
         if (g < 0) continue;
@@ -487,7 +501,7 @@ static int rkChooseLeaf(RkCh *c, int jl, int rr, int nk, int combo) {
         if (bad || g + cb < T2) continue;
         const int want = T2 - g;            // the child value a match needs (its maximum)
         if (want < 0) continue;
-        if (solveA(i + 1, nk, base + need, want - 1) == want) okm |= 1 << need;
+        if (solveA(i + 1, nk, base + need, want - 1) == want) okm |= 1u << need;
     }
     if (!okm) return 0;
     int f[NCOL], a[NCOL], gc[NCOL];
@@ -496,12 +510,17 @@ static int rkChooseLeaf(RkCh *c, int jl, int rr, int nk, int combo) {
     for (gc[1] = f[1]; gc[1] <= a[1]; gc[1]++)
     for (gc[2] = f[2]; gc[2] <= a[2]; gc[2]++)
     for (gc[3] = f[3]; gc[3] <= a[3]; gc[3]++) {
-        const int need = groupsMinJokers(gc, jl);
-        if (need < 0 || !((okm >> need) & 1)) continue;
-        if (gc[0] + gc[1] + gc[2] + gc[3] != bg[need]) continue;
-        for (int k = 0; k < NCOL; k++) c->gc[k] = gc[k];
-        c->need = need;
-        return 1;
+        const unsigned full = gJMask[RK_GCIDX(gc)];
+        // minOnly: only the fewest jokers gc can take (its lowest feasible count)
+        const unsigned m = okm & (c->minOnly ? full & (~full + 1u) : full);
+        if (!m) continue;
+        const int gsum = gc[0] + gc[1] + gc[2] + gc[3];
+        for (int need = 0; need <= nmax; need++) {     // smallest matching count first
+            if (!((m >> need) & 1u) || gsum != bg[need]) continue;
+            for (int k = 0; k < NCOL; k++) c->gc[k] = gc[k];
+            c->need = need;
+            return 1;
+        }
     }
     return 0;
 }
@@ -570,29 +589,44 @@ static int emitRun(RKResult *out, int color, const Run *r) {
     return 1;
 }
 
-// Rebuild the groups at number i from gc[]; returns jokers used, or -1 on overflow.
-static int emitGroups(RKResult *out, int i, const int gc[NCOL]) {
-    int mx = 0;
-    for (int k = 0; k < NCOL; k++) if (gc[k] > mx) mx = gc[k];
-    if (mx == 0) return 0;
-    // Colour with gc=2 -> both groups; gc=1 -> the smaller group (ties: group 0).
-    int G = mx, jok = 0;
-    int grp[2][NCOL], gsz[2] = { 0, 0 };
-    for (int g = 0; g < 2; g++) for (int k = 0; k < NCOL; k++) grp[g][k] = 0;
-    for (int k = 0; k < NCOL; k++)
-        if (gc[k] == 2) { grp[0][k] = 1; grp[1][k] = 1; gsz[0]++; gsz[1]++; }
-    for (int k = 0; k < NCOL; k++) if (gc[k] == 1) {
-        int g = (G == 1) ? 0 : (gsz[0] <= gsz[1] ? 0 : 1);
-        grp[g][k] = 1; gsz[g]++;
-    }
+// Rebuild the groups at number i from gc[] with exactly `need` jokers (a count in
+// groupsJokerMask(gc)); returns need, or -1 on overflow or an infeasible count.
+// Uses the fewest groups G that can take `need` jokers. Real tiles: colours with gc=2
+// first, then gc=1, ascending; each copy joins the smallest group not yet holding its
+// colour (ties: lowest index), which balances the sizes and so needs the fewest
+// jokers (for G == max(gc) this is: gc=2 -> both groups, gc=1 -> the smaller group).
+// Jokers: first fill every group to 3 tiles, then top groups up to 4 in index order.
+static int emitGroups(RKResult *out, int i, const int gc[NCOL], int need) {
+    int mx = 0, sum = 0;
+    for (int k = 0; k < NCOL; k++) { if (gc[k] > mx) mx = gc[k]; sum += gc[k]; }
+    if (sum == 0) return need == 0 ? 0 : -1;
+    int G = 0;
+    for (int g = mx; g <= sum && g <= RK_GMAX; g++)
+        if (need >= rkGrpLo(g, sum) && need <= 4 * g - sum) { G = g; break; }
+    if (G == 0) return -1;
+    int grp[RK_GMAX][NCOL], gsz[RK_GMAX], gj[RK_GMAX];
+    for (int g = 0; g < G; g++) { gsz[g] = 0; for (int k = 0; k < NCOL; k++) grp[g][k] = 0; }
+    for (int pass = 2; pass >= 1; pass--)
+        for (int k = 0; k < NCOL; k++) if (gc[k] == pass)
+            for (int copy = 0; copy < pass; copy++) {
+                int best = -1;
+                for (int g = 0; g < G; g++)
+                    if (!grp[g][k] && (best < 0 || gsz[g] < gsz[best])) best = g;
+                if (best < 0) return -1;          // cannot happen: gc[k] <= G
+                grp[best][k] = 1; gsz[best]++;
+            }
+    int extra = need;
+    for (int g = 0; g < G; g++) { gj[g] = gsz[g] < 3 ? 3 - gsz[g] : 0; extra -= gj[g]; }
+    for (int g = 0; g < G && extra > 0; g++)
+        while (gsz[g] + gj[g] < 4 && extra > 0) { gj[g]++; extra--; }
+    if (extra != 0) return -1;                    // cannot happen for a feasible need
     for (int g = 0; g < G; g++) {
-        int need = gsz[g] < 3 ? 3 - gsz[g] : 0; jok += need;
         if (!rkAddSet(out, RK_SET_GROUP, -1, i)) return -1;
         RKSet *s = &out->sets[out->nSets - 1];
         for (int k = 0; k < NCOL; k++) if (grp[g][k]) rkAddTile(s, k, i, 0);
-        for (int j = 0; j < need; j++) rkAddTile(s, -1, i, 1);
+        for (int j = 0; j < gj[g]; j++) rkAddTile(s, -1, i, 1);
     }
-    return jok;
+    return need;
 }
 
 // Fill out->sets and out->place along the optimal path of value best (exact). Returns
@@ -613,7 +647,14 @@ static int rkRecon(int best, RKResult *out) {
             c.raw[k] = h >= 0 ? gRaw[t[k]][hc][lc] : NULL;
             c.nraw[k] = h >= 0 ? gRawN[t[k]][hc][lc] : 0;
         }
-        if (jok > jokHi || !rkChooseRec(&c, 0, jokHi - jok, 0, 0, 0, 0)) { fail = i; break; }
+        // First as before this change allowed (each gc with its fewest jokers), so
+        // arrangements that needed no extra group jokers come out unchanged; only if
+        // nothing matches, let a gc take any feasible joker count.
+        int found = 0;
+        if (jok <= jokHi)
+            for (c.minOnly = 1; c.minOnly >= 0 && !found; c.minOnly--)
+                found = rkChooseRec(&c, 0, jokHi - jok, 0, 0, 0, 0);
+        if (!found) { fail = i; break; }
         int jokRunStep = 0, rrSum = 0, gsum = 0;
         for (int k = 0; k < NCOL; k++) {
             const RkRaw *o = c.pick[k];
@@ -645,7 +686,7 @@ static int rkRecon(int best, RKResult *out) {
             realUsed[k][i] += o->rr;
         }
         if (fail) break;
-        const int jokGrp = emitGroups(out, i, c.gc);
+        const int jokGrp = emitGroups(out, i, c.gc, c.need);
         if (jokGrp < 0) { fail = i; break; }
         for (int k = 0; k < NCOL; k++) { realUsed[k][i] += c.gc[k]; gsum += c.gc[k]; }
         jok += jokRunStep + jokGrp;
