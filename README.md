@@ -41,6 +41,7 @@ default to will sometimes be exactly where you need to reach.
 | `rksolver.h` | Header-only `rk_solve()` — the DP solver + move reconstruction |
 | `solver/rksolve.c` | Standalone CLI build of the solver (`cc -O2 -o rksolve solver/rksolve.c`) for testing |
 | `tests/turn_core_test.c` | Host test for AUTO's turn logic (the `RK_TURN_CORE` region; run line in the file) |
+| `tests/auto_core_test.c` | Host test for AUTO's placement core (the `RK_AUTO_CORE` region; run line in the file) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |
 
 ## Build (Theos, rootless)
