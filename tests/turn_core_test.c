@@ -1,0 +1,101 @@
+// Host test for AUTO's turn handling (the RK_TURN_CORE region of Tweak.xm).
+//
+//   awk '/RK_TURN_CORE_BEGIN/,/RK_TURN_CORE_END/' Tweak.xm > /tmp/rk_turn_core.h
+//   cc -std=c99 -Wall -Wno-unused-function -I. -I/tmp -o /tmp/turn_core_test tests/turn_core_test.c && /tmp/turn_core_test
+//
+// Run from the repository root. Exits non-zero on the first failed check.
+#include <stdio.h>
+#include <string.h>
+#include "rksolver.h"
+#include "rk_turn_core.h"
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+
+static void add(RKResult *r, int kind, int n, const int *nums) {
+    RKSet *s = &r->sets[r->nSets++];
+    s->kind = (unsigned char)kind; s->n = (unsigned char)n;
+    for (int q = 0; q < n; q++) s->t[q].num = (unsigned char)nums[q];
+}
+
+int main(void) {
+    // points: run 10-11-12 (33), group of 7s with a joker standing in (21)
+    static RKResult r;
+    memset(&r, 0, sizeof r);
+    int run[] = { 10, 11, 12 }, grp[] = { 7, 7, 7 };
+    add(&r, RK_SET_RUN, 3, run);
+    CHECK(rkResultPoints(&r) == 33);
+    add(&r, RK_SET_GROUP, 3, grp);
+    r.sets[1].t[2].joker = 1;
+    CHECK(rkResultPoints(&r) == 54);
+
+    // play or draw
+    CHECK(rkTurnChoice(0, 0, 0, 30) == RK_TURN_DRAW);      // nothing to place
+    CHECK(rkTurnChoice(-1, 0, 0, 30) == RK_TURN_DRAW);     // infeasible
+    CHECK(rkTurnChoice(3, 0, 6, 30) == RK_TURN_PLAY);      // after first meld any play counts
+    CHECK(rkTurnChoice(3, 1, 29, 30) == RK_TURN_DRAW);     // first meld short of 30
+    CHECK(rkTurnChoice(3, 1, 30, 30) == RK_TURN_PLAY);
+
+    // first meld through the real solver, rack only (empty board)
+    {
+        int board[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
+        static RKResult res;
+        memset(board, 0, sizeof board); memset(rack, 0, sizeof rack);
+        rack[2][10] = rack[2][11] = rack[2][12] = 1;               // red 10-11-12
+        rack[1][1] = rack[3][5] = 1;                               // loose tiles
+        int placed = rk_solve_ex(board, rack, 0, 0, &res);
+        CHECK(placed == 3 && rkResultPoints(&res) == 33);
+        CHECK(rkTurnChoice(placed, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+        memset(rack, 0, sizeof rack);
+        rack[0][1] = rack[0][2] = rack[0][3] = 1;                  // black 1-2-3: 6 points
+        placed = rk_solve_ex(board, rack, 0, 0, &res);
+        CHECK(placed == 3 && rkResultPoints(&res) == 6);
+        CHECK(rkTurnChoice(placed, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_DRAW);
+        CHECK(rkTurnChoice(placed, 0, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+        memset(rack, 0, sizeof rack);
+        rack[0][9] = rack[0][10] = 1;          // black 9-10 + joker (placed counts numbered tiles only)
+        placed = rk_solve_ex(board, rack, 0, 1, &res);
+        CHECK(placed == 2 && (rkResultPoints(&res) == 27 || rkResultPoints(&res) == 30));
+    }
+
+    RKTurn t; memset(&t, 0, sizeof t);
+    // never acts while whose turn it is cannot be read
+    for (int i = 0; i < 10; i++) CHECK(rkTurnPoll(&t, -1, 0, i) == RK_TA_NONE);
+    // never acts on someone else's turn
+    for (int i = 0; i < 10; i++) CHECK(rkTurnPoll(&t, 0, 0, i) == RK_TA_NONE);
+    // my turn: settles for one poll, then decides once
+    CHECK(rkTurnPoll(&t, 1, 0, 20) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 1, 0, 20.5) == RK_TA_DECIDE);
+    rkTurnRunStarted(&t);
+    CHECK(rkTurnPoll(&t, 1, 1, 21) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, -1, 1, 21.5) == RK_TA_NONE);      // unreadable mid-run: keep going
+    CHECK(t.phase == RK_PH_BUSY);
+    rkTurnEndSent(&t, 22, 4);
+    CHECK(rkTurnPoll(&t, 1, 0, 23) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 0, 0, 24) == RK_TA_END_OK);       // turn passed on
+    CHECK(rkTurnPoll(&t, 0, 0, 25) == RK_TA_NONE);
+
+    // next turn: draw that never takes -> one retry, then give up for the turn
+    CHECK(rkTurnPoll(&t, 1, 0, 30) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 1, 0, 30.5) == RK_TA_DECIDE);
+    rkTurnEndSent(&t, 30.5, 4);
+    CHECK(rkTurnPoll(&t, 1, 0, 33) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 1, 0, 35) == RK_TA_END_RETRY);
+    rkTurnEndSent(&t, 35, 4);
+    CHECK(rkTurnPoll(&t, 1, 0, 40) == RK_TA_END_FAIL);
+    for (int i = 0; i < 10; i++) CHECK(rkTurnPoll(&t, 1, 0, 41 + i) == RK_TA_NONE);  // once per turn
+    // the turn ending under a running placement stops it
+    CHECK(rkTurnPoll(&t, 0, 0, 60) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 1, 0, 61) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 1, 0, 61.5) == RK_TA_DECIDE);
+    rkTurnRunStarted(&t);
+    CHECK(rkTurnPoll(&t, 0, 1, 70) == RK_TA_STOPRUN);
+    // gave up mid-turn: nothing more until the next turn
+    CHECK(rkTurnPoll(&t, 1, 0, 80) == RK_TA_NONE);
+    CHECK(rkTurnPoll(&t, 1, 0, 80.5) == RK_TA_DECIDE);
+    rkTurnGiveUp(&t);
+    for (int i = 0; i < 10; i++) CHECK(rkTurnPoll(&t, 1, 0, 81 + i) == RK_TA_NONE);
+
+    printf(fails ? "%d check(s) failed\n" : "all turn-core checks passed\n", fails);
+    return fails != 0;
+}

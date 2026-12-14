@@ -103,6 +103,9 @@ typedef void*        (*t_class_get_nested_types)(void*, void**);
 typedef void*        (*t_class_from_type)(void*);
 typedef bool         (*t_class_is_valuetype)(void*);
 typedef int          (*t_type_get_type)(void*);
+typedef void*        (*t_class_get_parent)(void*);
+typedef void*        (*t_string_new)(const char*);
+typedef void         (*t_field_static_get_value)(void*, void*);
 
 static t_domain_get            f_domain_get;
 static t_thread_attach         f_thread_attach;
@@ -142,6 +145,11 @@ static t_class_get_nested_types f_class_get_nested_types;
 static t_class_from_type        f_class_from_type;
 static t_class_is_valuetype     f_class_is_valuetype;
 static t_type_get_type          f_type_get_type;
+// Optional: AUTO's turn handling (whose turn, first meld, the end-of-turn move).
+// Without them AUTO cannot tell whose turn it is, so it never acts.
+static t_class_get_parent       f_class_get_parent;
+static t_string_new             f_string_new;
+static t_field_static_get_value f_field_static_get_value;
 static const void *gAsmImg = NULL;   // Assembly-CSharp.dll
 static const void *gCoreImg = NULL;  // UnityEngine.CoreModule.dll
 
@@ -191,6 +199,9 @@ static BOOL resolveAPI(void) {
     if (!f_class_from_type) SYM(f_class_from_type, "il2cpp_class_from_il2cpp_type");
     SYM(f_class_is_valuetype, "il2cpp_class_is_valuetype");
     SYM(f_type_get_type, "il2cpp_type_get_type");
+    SYM(f_class_get_parent, "il2cpp_class_get_parent");
+    SYM(f_string_new, "il2cpp_string_new");
+    SYM(f_field_static_get_value, "il2cpp_field_static_get_value");
     return f_domain_get && f_thread_attach && f_domain_get_assemblies &&
            f_assembly_get_image && f_image_get_name && f_image_get_class_count &&
            f_image_get_class && f_class_get_name && f_class_get_namespace &&
@@ -1609,6 +1620,96 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
 }
 // RK_AUTO_CORE_END
 
+// ================= AUTO turn core (pure C) =================
+// What AUTO does with a turn, kept free of ObjC and il2cpp so a host test can
+// include this region verbatim (see tests/turn_core_test.c). The glue feeds it
+// one poll every half second: whether it is my turn (1 yes, 0 no, -1 could not
+// tell), whether a placing run is still going, and the time. It answers with
+// what to do next; the glue reports back what it did (run started, end-of-turn
+// move sent, gave up).
+//
+// Rules it encodes:
+//   * act only on my turn, and once per turn; a turn that cannot be read (-1)
+//     changes nothing, so an unreadable state never triggers a move;
+//   * wait for two my-turn polls in a row before acting, so the turn-start deal
+//     has landed before the board is read;
+//   * a turn that ends while tiles are still being placed stops the run;
+//   * after the end-of-turn move goes out, the turn has to pass to someone else
+//     within the timeout; otherwise retry once, then give up for this turn.
+// RK_TURN_CORE_BEGIN
+enum { RK_MIN_FIRST_MELD = 30 };   // RmkbGameDataManipulator.MIN_SUM_ON_FIRST_MELD (standard rules)
+
+// Face value of a solver result: jokers count as the number they stand in for
+// (the solver writes that number into the joker's slot).
+static int rkResultPoints(const RKResult *r) {
+    int p = 0;
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++)
+        for (int q = 0; q < r->sets[s].n && q < NNUM; q++) p += r->sets[s].t[q].num;
+    return p;
+}
+
+enum { RK_TURN_DRAW = 0, RK_TURN_PLAY = 1 };
+// placed: rack tiles the solver puts down (rk_solve_ex's value, <= 0 = nothing).
+// Before the first meld the glue solves the rack alone (no board access), and the
+// play has to reach minMeld points; otherwise the turn is a draw.
+static int rkTurnChoice(int placed, int firstMeldPending, int meldPoints, int minMeld) {
+    if (placed <= 0) return RK_TURN_DRAW;
+    if (firstMeldPending && meldPoints < minMeld) return RK_TURN_DRAW;
+    return RK_TURN_PLAY;
+}
+
+enum { RK_PH_IDLE = 0,      // waiting for my turn
+       RK_PH_BUSY,          // placing tiles
+       RK_PH_ENDING,        // end-of-turn move sent, waiting for the turn to pass
+       RK_PH_DONE };        // finished (or gave up) for this turn
+enum { RK_TA_NONE = 0,
+       RK_TA_DECIDE,        // my turn has settled: solve, then play or draw
+       RK_TA_STOPRUN,       // the turn ended under a running placement
+       RK_TA_END_OK,        // the end-of-turn move took: the turn passed on
+       RK_TA_END_RETRY,     // still my turn after the timeout: send it again
+       RK_TA_END_FAIL };    // still my turn after the retry: stop for this turn
+enum { RK_TURN_SETTLE = 2, RK_TURN_END_TRIES = 2 };
+
+typedef struct {
+    int phase;
+    int seen;               // consecutive my-turn polls while idle
+    int endTries;           // end-of-turn moves sent this turn
+    double deadline;        // when an ENDING wait times out
+} RKTurn;
+
+static int rkTurnPoll(RKTurn *t, int myTurn, int busy, double now) {
+    if (myTurn < 0) return RK_TA_NONE;
+    if (myTurn == 0) {
+        int was = t->phase;
+        t->phase = RK_PH_IDLE; t->seen = 0; t->endTries = 0;
+        if (was == RK_PH_BUSY) return RK_TA_STOPRUN;
+        if (was == RK_PH_ENDING) return RK_TA_END_OK;
+        return RK_TA_NONE;
+    }
+    switch (t->phase) {
+    case RK_PH_IDLE:
+        if (++t->seen < RK_TURN_SETTLE) return RK_TA_NONE;
+        t->seen = 0;
+        return RK_TA_DECIDE;      // the glue must answer with Run/End/GiveUp
+    case RK_PH_BUSY:
+        (void)busy;               // the run reports its own end (rkTurnRunDone)
+        return RK_TA_NONE;
+    case RK_PH_ENDING:
+        if (now < t->deadline) return RK_TA_NONE;
+        if (t->endTries < RK_TURN_END_TRIES) return RK_TA_END_RETRY;
+        t->phase = RK_PH_DONE;
+        return RK_TA_END_FAIL;
+    default:
+        return RK_TA_NONE;
+    }
+}
+static void rkTurnRunStarted(RKTurn *t) { t->phase = RK_PH_BUSY; }
+static void rkTurnEndSent(RKTurn *t, double now, double timeout) {
+    t->phase = RK_PH_ENDING; t->endTries++; t->deadline = now + timeout;
+}
+static void rkTurnGiveUp(RKTurn *t) { t->phase = RK_PH_DONE; }
+// RK_TURN_CORE_END
+
 // Lean live read for the AUTO tick: card id, location and grid cell of every
 // tile, straight from the view's TileContainer[] and each container's Card —
 // no runtime invokes, no ObjC objects. Returns the count (0 = nothing readable)
@@ -1659,6 +1760,10 @@ static int rkReadLiveTiles(void *view, RKLiveTile **out) {
 
 // Lookup tables for the AUTO tick (~20 KB), rebuilt each acting tick; main thread only.
 static RKLiveIndex gAutoIndex;
+
+// Owner id of my face-up rack, as rkGatherTiles last worked it out (AUTO's turn
+// check compares the current player against it).
+static NSString *gMyID = nil;
 
 static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) {
     if (!ensureImages() || !OFF.resolved) { return nil; }
@@ -1781,11 +1886,7 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         m[@"mine"] = @(mine);
         [res addObject:m];
     }
-    static NSString *lastMyID = nil;
-    if (myID && ![myID isEqualToString:lastMyID]) {
-        lastMyID = myID;
-
-    }
+    if (myID) gMyID = myID;            // AUTO's turn check compares against it
     // One line per change: how the value layout was resolved and what was read.
     // No player ids here — only whether mine was identified.
     if (rkLogOn()) {
@@ -1805,6 +1906,406 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         if (![sum isEqualToString:lastSum]) { lastSum = sum; RKLOG(@"%@", sum); }
     }
     return res;
+}
+
+// ================= AUTO turn glue: whose turn, first meld, ending the turn =================
+// Nothing in the tweak knew whose turn it was: AUTO played whenever it was tapped
+// and left confirming to you. To play every one of my turns by itself it needs
+// three things from the game, all reached by name at runtime, the same way the
+// tile reader works (no hooks, no hard-coded offsets):
+//   1. the live RmkbGameData. It is not a UnityEngine.Object, so it cannot be
+//      found directly; it is read out of whichever game MonoBehaviour holds one in
+//      a field (searched once, then cached as class + field);
+//   2. whose turn it is: the current player's client in that RmkbGameData, matched
+//      by player id against my id (the owner of the face-up rack tiles);
+//   3. my client's FirstMeldPlaced, for the 30-point initial meld.
+// The class, field and method names used for 1 and 2 are not in the recon dumps
+// (only RmkbGameData's own fields, ClientByID/BySeat/ByIndex and
+// RmkbGameClient.FirstMeldPlaced are), so they are picked by name pattern. Every
+// pick, and the full field/method list of the game-data classes, goes to
+// rk_recon.log when logging is on, so a wrong pick can be seen and fixed. When
+// any of it cannot be read, rkMyTurn says "can't tell" and AUTO does nothing.
+
+static void *rkParent(void *c) { return (c && f_class_get_parent) ? f_class_get_parent(c) : NULL; }
+
+// cls is, or derives from, a class called name.
+static BOOL rkDerives(void *cls, const char *name) {
+    for (int d = 0; cls && d < 16; d++, cls = rkParent(cls)) {
+        const char *n = f_class_get_name ? f_class_get_name(cls) : NULL;
+        if (n && strcmp(n, name) == 0) return YES;
+    }
+    return NO;
+}
+
+// IL2CPP type codes (Il2CppTypeEnum) the search looks at.
+enum { RK_T_BOOL = 0x02, RK_T_I4 = 0x08, RK_T_STRING = 0x0e, RK_T_CLASS = 0x12 };
+
+static int rkTypeCode(void *type) { return (type && f_type_get_type) ? f_type_get_type(type) : -1; }
+
+// The class of a reference-typed (non-generic) field or return type, else NULL.
+// Only plain CLASS types are resolved: generic instances are skipped on purpose
+// (type-name calls on generic-heavy types crashed the game before).
+static void *rkTypeClass(void *type) {
+    if (rkTypeCode(type) != RK_T_CLASS || !f_class_from_type) return NULL;
+    return f_class_from_type(type);
+}
+
+static BOOL rkNameHas(const char *n, const char *k) { return n && k && strcasestr(n, k) != NULL; }
+
+// Every live instance of a UnityEngine.Object subclass (FindObjectsOfTypeAll; the
+// array also holds inactive objects and prefabs, so callers check what they read).
+static void **rkLiveObjects(void *cls, size_t *n) {
+    *n = 0;
+    if (!cls || !gCoreImg || !f_runtime_invoke || !f_class_get_type || !f_type_get_object) return NULL;
+    static void *sFind = NULL;
+    if (!sFind) {
+        void *objC = f_class_from_name(gCoreImg, "UnityEngine", "Object");
+        sFind = objC ? f_class_get_method_from_name(objC, "FindObjectsOfTypeAll", 1) : NULL;
+    }
+    if (!sFind) return NULL;
+    void *pv[1] = { f_type_get_object(f_class_get_type(cls)) };
+    void *exc = NULL;
+    void *arr = f_runtime_invoke(sFind, NULL, pv, &exc);
+    if (exc || !arr || !f_array_length) return NULL;
+    *n = f_array_length(arr);
+    if (*n > 64) *n = 64;
+    return (void **)((char *)arr + 0x20);
+}
+
+// One-time dump of a class chain's instance fields and methods (names and type
+// codes only), for the opt-in log.
+static void rkLogClassChain(const char *tag, void *cls) {
+    if (!rkLogOn() || !cls) return;
+    for (int d = 0; cls && d < 8; d++, cls = rkParent(cls)) {
+        const char *cn = f_class_get_name(cls);
+        if (!cn || strcmp(cn, "Object") == 0) break;
+        NSMutableString *ln = [NSMutableString stringWithFormat:@"[turn] %s %s fields:", tag, cn];
+        void *iter = NULL, *f;
+        while ((f = f_class_get_fields(cls, &iter))) {
+            int flags = f_field_get_flags ? f_field_get_flags(f) : 0;
+            void *ty = f_field_get_type(f);
+            void *fc = rkTypeClass(ty);
+            const char *fcn = fc ? f_class_get_name(fc) : NULL;
+            [ln appendFormat:@" %s%s@0x%zx:%x%s%s", (flags & 0x10) ? "static " : "",
+                f_field_get_name(f) ?: "?", f_field_get_offset(f), rkTypeCode(ty),
+                fcn ? "/" : "", fcn ?: ""];
+        }
+        RKLOG(@"%@", ln);
+        if (f_class_get_methods && f_method_get_name) {
+            NSMutableString *ml = [NSMutableString stringWithFormat:@"[turn] %s %s methods:", tag, cn];
+            void *mi = NULL; const void *m;
+            while ((m = f_class_get_methods(cls, &mi)))
+                [ml appendFormat:@" %s/%u", f_method_get_name(m) ?: "?",
+                    f_method_get_param_count ? f_method_get_param_count(m) : 0];
+            RKLOG(@"%@", ml);
+        }
+    }
+}
+
+// ---- 1. the live RmkbGameData ----
+static void *gGDHolderCls = NULL;      // MonoBehaviour class holding it
+static size_t gGDHolderOff = 0;        // offset of the RmkbGameData field
+static double gGDLastSearch = -1e9;
+
+// How likely a field is to hold the game currently being played.
+static int rkGDFieldScore(const char *cls, const char *fld) {
+    int s = 0;
+    if (rkNameHas(fld, "Current")) s += 4;
+    if (rkNameHas(fld, "GameData")) s += 1;
+    if (rkNameHas(cls, "Master") || rkNameHas(cls, "Client") || rkNameHas(cls, "Flow")) s += 2;
+    if (rkNameHas(cls, "AI") || rkNameHas(cls, "Tutorial") || rkNameHas(cls, "Competition")) s -= 3;
+    static const char *bad[] = { "Prev", "Last", "Old", "Start", "Backup", "Temp", "Saved",
+                                 "Initial", "Compar", "Clone", "Local", "Pending", NULL };
+    for (int k = 0; bad[k]; k++) if (rkNameHas(fld, bad[k])) s -= 5;
+    return s;
+}
+
+static void *rkGDRead(void *holderCls, size_t off) {
+    size_t n = 0;
+    void **objs = rkLiveObjects(holderCls, &n);
+    for (size_t i = 0; objs && i < n; i++) {
+        if (!objs[i]) continue;
+        void *gd = *(void **)((char *)objs[i] + off);
+        if (gd && f_object_get_class && rkDerives(f_object_get_class(gd), "RmkbGameData")) return gd;
+    }
+    return NULL;
+}
+
+// Search Assembly-CSharp's game MonoBehaviours (Rmkb*/Base*) for an instance field
+// typed BaseGameData or a subclass, best-scoring first, and keep the first one
+// that holds a live RmkbGameData. Searches at most every 5 s.
+static void *rkGameData(void) {
+    if (!ensureImages() || !f_class_get_parent || !f_object_get_class) return NULL;
+    if (gGDHolderCls) {
+        void *gd = rkGDRead(gGDHolderCls, gGDHolderOff);
+        if (gd) return gd;
+    }
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - gGDLastSearch < 5.0) return NULL;
+    gGDLastSearch = now;
+    if (!f_image_get_class_count || !f_image_get_class) return NULL;
+
+    typedef struct { void *cls; size_t off; int score; const char *cn, *fn; } Cand;
+    Cand cand[32]; int nc = 0;
+    size_t ncls = f_image_get_class_count(gAsmImg);
+    for (size_t i = 0; i < ncls && nc < 32; i++) {
+        void *c = (void *)f_image_get_class(gAsmImg, i);
+        const char *cn = c ? f_class_get_name(c) : NULL;
+        if (!cn || (strncmp(cn, "Rmkb", 4) != 0 && strncmp(cn, "Base", 4) != 0)) continue;
+        if (!rkDerives(c, "MonoBehaviour")) continue;
+        for (void *k = c; k && nc < 32; k = rkParent(k)) {
+            const char *kn = f_class_get_name(k);
+            if (kn && strcmp(kn, "MonoBehaviour") == 0) break;
+            void *iter = NULL, *f;
+            while ((f = f_class_get_fields(k, &iter)) && nc < 32) {
+                if (f_field_get_flags(f) & 0x10) continue;          // statics: never touched
+                void *fc = rkTypeClass(f_field_get_type(f));
+                if (!fc || !rkDerives(fc, "BaseGameData")) continue;
+                Cand *cd = &cand[nc++];
+                cd->cls = c; cd->off = f_field_get_offset(f);
+                cd->cn = cn; cd->fn = f_field_get_name(f);
+                cd->score = rkGDFieldScore(cn, cd->fn);
+            }
+        }
+    }
+    // best score first (insertion sort; nc <= 32)
+    for (int a = 1; a < nc; a++)
+        for (int b = a; b > 0 && cand[b].score > cand[b - 1].score; b--) {
+            Cand t = cand[b]; cand[b] = cand[b - 1]; cand[b - 1] = t;
+        }
+    for (int a = 0; a < nc; a++) {
+        void *gd = rkGDRead(cand[a].cls, cand[a].off);
+        RKLOG(@"[turn] gamedata candidate %s.%s score=%d -> %s", cand[a].cn, cand[a].fn ?: "?",
+              cand[a].score, gd ? "live" : "null");
+        if (!gd) continue;
+        gGDHolderCls = cand[a].cls; gGDHolderOff = cand[a].off;
+        RKLOG(@"[turn] gamedata from %s.%s @0x%zx", cand[a].cn, cand[a].fn ?: "?", cand[a].off);
+        static BOOL dumped = NO;
+        if (!dumped) { dumped = YES; rkLogClassChain("gamedata", f_object_get_class(gd)); }
+        return gd;
+    }
+    if (!nc) RKLOG(@"[turn] no MonoBehaviour field of type BaseGameData found");
+    return NULL;
+}
+
+// ---- 2. clients and the current player ----
+static void *rkInvoke1(void *obj, const char *method, void *arg) {
+    if (!obj || !f_object_get_class || !f_class_get_method_from_name || !f_runtime_invoke) return NULL;
+    void *cls = f_object_get_class(obj);
+    void *m = NULL;
+    for (void *k = cls; k && !m; k = rkParent(k)) m = f_class_get_method_from_name(k, method, 1);
+    if (!m) return NULL;
+    void *args[1] = { arg }; void *exc = NULL;
+    void *r = f_runtime_invoke(m, obj, args, &exc);
+    return exc ? NULL : r;
+}
+
+// The client's player id: a string field named PlayerID (or ending in ID), found
+// once on the client's class chain.
+static NSString *rkClientID(void *client) {
+    static size_t sOff = 0; static BOOL sDone = NO;
+    if (!client) return nil;
+    if (!sDone) {
+        sDone = YES;
+        size_t best = 0; int bestRank = 0;
+        for (void *k = f_object_get_class(client); k; k = rkParent(k)) {
+            void *iter = NULL, *f;
+            while ((f = f_class_get_fields(k, &iter))) {
+                if (f_field_get_flags(f) & 0x10) continue;
+                if (rkTypeCode(f_field_get_type(f)) != RK_T_STRING) continue;
+                const char *fn = f_field_get_name(f);
+                int rank = (fn && strcmp(fn, "PlayerID") == 0) ? 3
+                         : rkNameHas(fn, "PlayerID") ? 2
+                         : (fn && strlen(fn) >= 2 && strcasecmp(fn + strlen(fn) - 2, "ID") == 0) ? 1 : 0;
+                if (rank > bestRank) { bestRank = rank; best = f_field_get_offset(f); }
+            }
+        }
+        sOff = best;
+        RKLOG(@"[turn] client id field @0x%zx (rank %d)", sOff, bestRank);
+        rkLogClassChain("client", f_object_get_class(client));
+    }
+    if (!sOff) return nil;
+    void *s = *(void **)((char *)client + sOff);
+    return s ? decodeString(s) : nil;
+}
+
+// How the current player is read off RmkbGameData, worked out once.
+enum { RK_CUR_NONE = 0, RK_CUR_METHOD, RK_CUR_FIELD_CLIENT, RK_CUR_FIELD_ID,
+       RK_CUR_FIELD_SEAT, RK_CUR_FIELD_INDEX };
+static int gCurHow = -1;               // -1 not worked out yet
+static const void *gCurMethod = NULL;
+static size_t gCurOff = 0;
+
+static BOOL rkTurnish(const char *n) {
+    return rkNameHas(n, "Current") || rkNameHas(n, "Turn") || rkNameHas(n, "Active");
+}
+
+static void rkResolveCurrent(void *gd) {
+    gCurHow = RK_CUR_NONE;
+    const char *picked = "none";
+    // a) a no-argument instance getter returning a client: get_CurrentClient()...
+    for (void *k = f_object_get_class(gd); k && gCurHow == RK_CUR_NONE && f_class_get_methods; k = rkParent(k)) {
+        void *mi = NULL; const void *m;
+        while ((m = f_class_get_methods(k, &mi))) {
+            const char *mn = f_method_get_name ? f_method_get_name(m) : NULL;
+            if (!rkTurnish(mn) || !f_method_get_param_count || f_method_get_param_count(m) != 0) continue;
+            unsigned iflags = 0;
+            if (f_method_get_flags && (f_method_get_flags(m, &iflags) & 0x10)) continue;   // static
+            void *rc = f_method_get_return_type ? rkTypeClass(f_method_get_return_type(m)) : NULL;
+            if (!rc || !rkDerives(rc, "BaseGameClient")) continue;
+            gCurHow = RK_CUR_METHOD; gCurMethod = m; picked = mn; break;
+        }
+    }
+    // b) a field: client object, then player-id string, then seat/index int
+    int bestRank = 0; size_t bestOff = 0; int bestHow = RK_CUR_NONE; const char *bestName = NULL;
+    for (void *k = f_object_get_class(gd); k && gCurHow == RK_CUR_NONE; k = rkParent(k)) {
+        void *iter = NULL, *f;
+        while ((f = f_class_get_fields(k, &iter))) {
+            if (f_field_get_flags(f) & 0x10) continue;
+            const char *fn = f_field_get_name(f);
+            if (!rkTurnish(fn)) continue;
+            void *ty = f_field_get_type(f);
+            int code = rkTypeCode(ty), how = RK_CUR_NONE, rank = 0;
+            void *fc = rkTypeClass(ty);
+            if (fc && rkDerives(fc, "BaseGameClient")) { how = RK_CUR_FIELD_CLIENT; rank = 4; }
+            else if (code == RK_T_STRING && rkNameHas(fn, "ID")) { how = RK_CUR_FIELD_ID; rank = 3; }
+            else if (code == RK_T_I4 && !rkNameHas(fn, "Count") && !rkNameHas(fn, "Time") &&
+                     !rkNameHas(fn, "Round") && !rkNameHas(fn, "Num") && !rkNameHas(fn, "Start")) {
+                if (rkNameHas(fn, "Seat")) { how = RK_CUR_FIELD_SEAT; rank = 2; }
+                else if (rkNameHas(fn, "Index") || rkNameHas(fn, "Player") || rkNameHas(fn, "Turn")) {
+                    how = RK_CUR_FIELD_INDEX; rank = 1;
+                }
+            }
+            if (rank > bestRank) { bestRank = rank; bestOff = f_field_get_offset(f); bestHow = how; bestName = fn; }
+        }
+    }
+    if (gCurHow == RK_CUR_NONE && bestHow != RK_CUR_NONE) {
+        gCurHow = bestHow; gCurOff = bestOff; picked = bestName ?: "?";
+    }
+    RKLOG(@"[turn] current player via %s (how=%d off=0x%zx)", picked, gCurHow, gCurOff);
+}
+
+static void *rkCurrentClient(void *gd, NSString **idOut) {
+    *idOut = nil;
+    if (gCurHow < 0) rkResolveCurrent(gd);
+    void *exc = NULL;
+    switch (gCurHow) {
+    case RK_CUR_METHOD: {
+        void *c = f_runtime_invoke(gCurMethod, gd, NULL, &exc);
+        return exc ? NULL : c;
+    }
+    case RK_CUR_FIELD_CLIENT: return *(void **)((char *)gd + gCurOff);
+    case RK_CUR_FIELD_ID: {
+        void *s = *(void **)((char *)gd + gCurOff);
+        *idOut = s ? decodeString(s) : nil;
+        return NULL;
+    }
+    case RK_CUR_FIELD_SEAT: {
+        int v = *(int *)((char *)gd + gCurOff);
+        return rkInvoke1(gd, "ClientBySeat", &v);
+    }
+    case RK_CUR_FIELD_INDEX: {
+        int v = *(int *)((char *)gd + gCurOff);
+        return rkInvoke1(gd, "ClientByIndex", &v);
+    }
+    default: return NULL;
+    }
+}
+
+// 1 = my turn, 0 = someone else's, -1 = can't tell (then AUTO must not act).
+static int rkMyTurn(void) {
+    if (!gMyID.length) return -1;
+    void *gd = rkGameData();
+    if (!gd) return -1;
+    NSString *cur = nil;
+    void *client = rkCurrentClient(gd, &cur);
+    if (client) cur = rkClientID(client);
+    if (!cur.length) return -1;
+    return [cur isEqualToString:gMyID] ? 1 : 0;
+}
+
+// My RmkbGameClient, via RmkbGameData.ClientByID(my id).
+static void *rkMyClient(void) {
+    if (!gMyID.length || !f_string_new) return NULL;
+    void *gd = rkGameData();
+    if (!gd) return NULL;
+    void *s = f_string_new(gMyID.UTF8String);
+    return s ? rkInvoke1(gd, "ClientByID", s) : NULL;
+}
+
+// ---- 3. first meld ----
+// 1 = my first meld is still to come (30-point rule applies), 0 = placed,
+// -1 = unknown (the caller then plays it safe and applies the rule).
+static int rkFirstMeldPending(void) {
+    static size_t sOff = 0; static BOOL sTried = NO;
+    if (!sTried) {
+        sTried = YES;
+        void *cls = f_class_from_name(gAsmImg, "", "RmkbGameClient");
+        const RKFieldSpec fs[] = { {"FirstMeldPlaced", &sOff}, {NULL, NULL} };
+        if (rkResolveFields(cls, fs) != 1) sOff = 0;
+        RKLOG(@"[turn] FirstMeldPlaced @0x%zx", sOff);
+    }
+    if (!sOff) return -1;
+    void *me = rkMyClient();
+    if (!me) return -1;
+    return *(bool *)((char *)me + sOff) ? 0 : 1;
+}
+
+// ---- ending the turn ----
+// The end-of-turn buttons are not in the recon; what is known is the move type
+// enum BaseMovesData.MoveType { PlayerAction, ConfirmMove, UndoMove, PassMove, AI }
+// and that a real drag ends in FireMoveMadeEvent with an RmkbMovesData. So the
+// turn is ended the same way: an RmkbMovesData whose TypeOfMove is ConfirmMove
+// (after placing) or PassMove (draw a tile), fired through the view. The enum
+// values are read from the enum itself when possible (fallback 1 and 3).
+static int rkMoveTypeValue(const char *name, int fallback) {
+    void *bm = f_class_from_name(gAsmImg, "", "BaseMovesData");
+    if (!bm || !f_class_get_nested_types) return fallback;
+    void *iter = NULL, *nc;
+    while ((nc = f_class_get_nested_types(bm, &iter))) {
+        const char *nn = f_class_get_name(nc);
+        if (!nn || strcmp(nn, "MoveType") != 0) continue;
+        // An enum member is a static literal field; il2cpp_field_static_get_value
+        // reads a literal's value from metadata (no class initialisation). Without
+        // it, fall back to the declared order (value__ first, then one static per
+        // member), which matches the recon's PlayerAction..AI listing.
+        void *fi = NULL, *f; int idx = 0;
+        while ((f = f_class_get_fields(nc, &fi))) {
+            if (!(f_field_get_flags(f) & 0x10)) continue;
+            const char *fn = f_field_get_name(f);
+            if (fn && strcmp(fn, name) == 0) {
+                int v = idx;
+                if (f_field_static_get_value) f_field_static_get_value(f, &v);
+                return v;
+            }
+            idx++;
+        }
+    }
+    return fallback;
+}
+
+static BOOL rkFireTurnMove(const char *typeName, int fallback) {
+    static size_t sType = 0, sSeat = 0; static BOOL sTried = NO;
+    if (!sTried) {
+        sTried = YES;
+        void *bm = f_class_from_name(gAsmImg, "", "BaseMovesData");
+        const RKFieldSpec fs[] = { {"TypeOfMove", &sType}, {"MoveMakingSeat", &sSeat}, {NULL, NULL} };
+        int got = rkResolveFields(bm, fs);
+        if (!sType) got = 0;
+        RKLOG(@"[turn] BaseMovesData TypeOfMove@0x%zx MoveMakingSeat@0x%zx (%d)", sType, sSeat, got);
+    }
+    if (!sType || !f_object_new || !f_class_get_method_from_name || !f_runtime_invoke) return NO;
+    void *cls = f_class_from_name(gAsmImg, "", "RmkbMovesData");
+    if (!cls) return NO;
+    void *md = f_object_new(cls);
+    if (!md) return NO;
+    void *ctor = f_class_get_method_from_name(cls, ".ctor", 0);
+    if (ctor) { void *exc = NULL; f_runtime_invoke(ctor, md, NULL, &exc); if (exc) return NO; }
+    int type = rkMoveTypeValue(typeName, fallback);
+    *(int *)((char *)md + sType) = type;
+    RKLOG(@"[turn] fire %s (TypeOfMove=%d, seat left at ctor default %d)", typeName, type,
+          sSeat ? *(int *)((char *)md + sSeat) : -1);
+    return rkApplyMove(md);
 }
 
 // ================= On-screen overlay (button + result panel) =================
@@ -1852,6 +2353,15 @@ static NSTimer *gRefreshTimer = nil;
 static UIButton *gAutoBtn = nil;
 static UIButton *gRobotBtn = nil;
 static NSTimer *gAutoTimer = nil;   // paces auto-place: one move per tick
+// AUTO mode: while on, each of my turns is played (or drawn) by itself.
+static BOOL gTurnMode = NO;
+static NSTimer *gTurnTimer = nil;    // polls whose turn it is
+static RKTurn gTurn;                 // see RK_TURN_CORE
+static int gTurnLastMine = -2;       // last rkMyTurn value (for logging/toasts)
+static int gTurnEndKind = 0;         // 1 confirm, 2 draw: what ended (or is ending) the turn
+static int gTurnRackAtEnd = -1;      // my rack size when that move went out (-1 unknown)
+static const NSTimeInterval kTurnPoll = 0.5;
+static const NSTimeInterval kTurnEndTimeout = 4.0;
 
 // Seconds per placed tile — hold the AUTO button to change it.
 //
@@ -2077,48 +2587,200 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
     return sets;
 }
 
-// Auto-place: lay the solver's whole target configuration onto the board through
-// the game's own move path, replacing the tangle of AR lines with actual moves.
+// Tiles in my rack, -1 when nothing was read.
+static int rkMyRackCount(NSArray *tiles) {
+    if (!tiles.count) return -1;
+    int n = 0;
+    for (NSDictionary *t in tiles)
+        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue]) n++;
+    return n;
+}
+
+// AUTO is a mode now: while it is on, every one of my turns is played by itself
+// (rkTurnPoll decides when). On my turn it solves; if anything can go down it is
+// placed (placeTiles) and the turn confirmed, otherwise a tile is drawn. Nothing
+// happens on other players' turns, or when whose turn it is cannot be read.
++ (void)autoTap {
+    if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
+    ensureHooksMainThread();
+    gTurnMode = YES;
+    memset(&gTurn, 0, sizeof(gTurn));
+    gTurnLastMine = -2;
+    [self styleAuto:YES];
+    [self toast:@"AUTO 켜짐 — 내 차례를 기다리는 중"];
+    [gTurnTimer invalidate];
+    gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
+        [RKOverlay turnTick];
+    }];
+    [self turnTick];
+}
+
++ (void)stopTurnMode:(NSString *)why {
+    [gTurnTimer invalidate]; gTurnTimer = nil;
+    [gAutoTimer invalidate]; gAutoTimer = nil;
+    gTurnMode = NO;
+    memset(&gTurn, 0, sizeof(gTurn));
+    [self styleAuto:NO];
+    if (why) [self toast:why];
+    rkSyncVisuals();
+}
+
+// One poll of the turn: read whose turn it is and do what rkTurnPoll says.
++ (void)turnTick {
+    if (!gTurnMode) return;
+    NSArray *tiles = nil;
+    if (!gAutoTimer) {                       // a running placement reads the board itself
+        CGFloat H = gWin.bounds.size.height;
+        CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
+        tiles = rkGatherTiles(H, scale);     // also refreshes gMyID and gView
+    }
+    int mine = rkMyTurn();
+    if (mine != gTurnLastMine) {
+        RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
+        if (mine < 0 && gTurn.phase == RK_PH_IDLE)
+            [self toast:@"AUTO: 누구 차례인지 읽지 못함 — 아무것도 안 함"];
+        else if (mine == 0 && gTurn.phase == RK_PH_IDLE)
+            [self toast:@"AUTO: 상대 차례 — 대기 중"];
+        gTurnLastMine = mine;
+    }
+    switch (rkTurnPoll(&gTurn, mine, gAutoTimer != nil, CFAbsoluteTimeGetCurrent())) {
+    case RK_TA_DECIDE:
+        [self playOrDraw:tiles];
+        break;
+    case RK_TA_STOPRUN:
+        [gAutoTimer invalidate]; gAutoTimer = nil;
+        rkSyncVisuals();
+        [self toast:@"AUTO: 차례가 끝나 배치를 멈춤"];
+        break;
+    case RK_TA_END_OK:
+        [self toast:gTurnEndKind == 2 ? @"AUTO: 한 장 뽑고 차례 넘김" : @"AUTO: 확정하고 차례 넘김"];
+        break;
+    case RK_TA_END_RETRY: {
+        int rackNow = rkMyRackCount(tiles);
+        if (gTurnEndKind == 2 && rackNow >= 0 && gTurnRackAtEnd >= 0 && rackNow > gTurnRackAtEnd) {
+            // The tile arrived; the turn just has not moved on yet. Keep waiting.
+            gTurn.deadline = CFAbsoluteTimeGetCurrent() + kTurnEndTimeout;
+        } else if (gTurnEndKind == 2) {
+            // No tile came: maybe the game's one button sends ConfirmMove either
+            // way. Nothing was placed this turn, so try that once.
+            [self sendEndOfTurn:2 alternate:YES rack:rackNow];
+        } else {
+            // Never re-send a confirm: if the first one did land and the turn is
+            // just slow to pass, a second could be taken as a draw.
+            rkTurnGiveUp(&gTurn);
+            [self toast:@"AUTO: 확정했는데 차례가 안 넘어감 — 직접 확인해 주세요"];
+        }
+        break;
+    }
+    case RK_TA_END_FAIL:
+        [self toast:gTurnEndKind == 2 ? @"AUTO: 드로우가 안 됨 — 직접 뽑아 주세요"
+                                      : @"AUTO: 확정이 안 됨 — 보드를 확인해 주세요"];
+        break;
+    default:
+        break;
+    }
+}
+
+// My turn has settled: solve, then place or draw.
++ (void)playOrDraw:(NSArray *)tiles {
+    if (!tiles.count) {
+        [self toast:@"AUTO: 타일을 못 읽음 — 이번 차례는 건너뜀"];
+        rkTurnGiveUp(&gTurn);
+        return;
+    }
+    // Before my first meld only my own tiles may form sets (no board access), so
+    // solve the rack alone and require 30 points. Unknown counts as "before".
+    int fm = rkFirstMeldPending();
+    BOOL pending = fm != 0;
+    NSArray *solveTiles = tiles;
+    if (pending) {
+        NSMutableArray *rackOnly = [NSMutableArray array];
+        for (NSDictionary *t in tiles)
+            if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue]) [rackOnly addObject:t];
+        solveTiles = rackOnly;
+    }
+    RKResult *res = &gBridgeRes;
+    RKPickTile *rec = NULL; int nRec = 0;
+    RKSolveStatus st = rkSolveGathered(solveTiles, YES, res, &rec, &nRec);
+    if (st == RK_SOLVE_BADREAD) { [self toast:kRKBadReadMsg]; rkTurnGiveUp(&gTurn); return; }
+    if (st == RK_SOLVE_INFEASIBLE) {
+        // Only possible with board tiles in the solve: the board itself does not
+        // parse as valid sets (tiles left half-placed). Don't touch it.
+        [self toast:@"AUTO: 보드를 유효한 세트로 해석 못함 — 이번 차례는 직접"];
+        rkTurnGiveUp(&gTurn);
+        return;
+    }
+    int placed = st == RK_SOLVE_OK ? res->placed : 0;
+    int points = rkResultPoints(res);
+    int choice = rkTurnChoice(placed, pending, points, RK_MIN_FIRST_MELD);
+    RKLOG(@"[turn] decide: firstMeld=%d placed=%d points=%d -> %s", fm, placed, points,
+          choice == RK_TURN_PLAY ? "play" : "draw");
+    if (choice == RK_TURN_DRAW) {
+        if (placed > 0 && pending)
+            [self toast:[NSString stringWithFormat:@"AUTO: 첫 등록 %d점 < 30 — 한 장 뽑음", points]];
+        [self sendEndOfTurn:2 alternate:NO rack:rkMyRackCount(tiles)];
+        return;
+    }
+    if ([self placeTiles:tiles solveTiles:solveTiles res:res rec:rec count:nRec]) {
+        rkTurnRunStarted(&gTurn);
+    } else {
+        // The solver found a play but there was nothing to move (or no board
+        // rectangle): leave the turn to the player rather than guess.
+        rkTurnGiveUp(&gTurn);
+    }
+}
+
+// kind 1: confirm after placing; kind 2: draw. alternate: a draw's retry, sent
+// as ConfirmMove. rack: my rack size now (-1 unknown), to tell later whether a
+// draw arrived.
++ (void)sendEndOfTurn:(int)kind alternate:(BOOL)alternate rack:(int)rack {
+    gTurnEndKind = kind;
+    gTurnRackAtEnd = rack;
+    BOOL draw = kind == 2 && !alternate;
+    BOOL fired = draw ? rkFireTurnMove("PassMove", 3) : rkFireTurnMove("ConfirmMove", 1);
+    if (!fired) {
+        [self toast:@"AUTO: 차례 끝내기 실패 (move 생성/호출 실패)"];
+        rkTurnGiveUp(&gTurn);
+        return;
+    }
+    rkSyncVisuals();
+    rkTurnEndSent(&gTurn, CFAbsoluteTimeGetCurrent(), kTurnEndTimeout);
+    [self toast:kind == 2 ? @"AUTO: 낼 게 없음 — 한 장 뽑는 중" : @"AUTO: 배치 끝 — 확정 중"];
+}
+
+// A placement run ended. clean: every set was completed and none abandoned.
++ (void)runFinished:(BOOL)clean {
+    if (!gTurnMode || gTurn.phase != RK_PH_BUSY) return;
+    if (!clean) {
+        [self toast:@"AUTO: 못 놓은 세트가 있어 확정 안 함 — 직접 확인해 주세요"];
+        rkTurnGiveUp(&gTurn);
+        return;
+    }
+    // Give the last move a moment to land before confirming, and confirm only if
+    // it is still this turn and still mine.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!gTurnMode || gTurn.phase != RK_PH_BUSY || gAutoTimer) return;
+        if (rkMyTurn() != 1) return;          // the next poll sorts out the phase
+        [RKOverlay sendEndOfTurn:1 alternate:NO rack:-1];
+    });
+}
+
+// Place the solved sets through the game's own move path (one run of gAutoTimer).
+// tiles: everything gathered (board occupancy); solveTiles: what was solved, which
+// rec/res index into. Returns NO (with a toast) when there is nothing to place.
 //
 // Layout starts *below* everything currently on the board. That keeps the target
 // cells disjoint from the source cells, so no move can ever land on a tile that
 // hasn't moved yet — with an in-place layout the ordering constraints become a
-// real dependency graph. The turn is deliberately NOT confirmed: you review the
-// result and press the game's own confirm (or undo).
-+ (void)autoTap {
-    // A run in flight means this tap is "stop". Its plan described the board as
-    // it was when the run began, so there is nothing worth resuming later — the
-    // next tap re-solves against whatever the board looks like then.
-    if (gAutoTimer) {
-        [gAutoTimer invalidate]; gAutoTimer = nil;
-        [self styleAuto:NO];
-        [self toast:@"자동배치 중지"];
-        return;
-    }
-    ensureHooksMainThread();
-    // Sort the rack before planning so tiles of the same run end up adjacent and
-    // can be lifted as one block. Re-read the board afterwards, since the plan
-    // has to describe where the tiles are *now*.
-    // No rack sort. Sorting by colour only makes a set's tiles adjacent when the
-    // set is a run; groups stay scattered, so it bought a block grab only
-    // occasionally while always costing a move and a wait.
-    CGFloat H = gWin.bounds.size.height;
-    CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
-    NSArray *tiles = rkGatherTiles(H, scale);
-    if (!tiles.count) { [self toast:@"타일을 못 읽음 — 매치 화면에서"]; return; }
-    // An infeasible board gives an empty result: no sets, so this falls through to
-    // the "no sets" toast below, as before.
-    RKResult *res = &gBridgeRes;
-    RKPickTile *rec = NULL; int nRec = 0;
-    RKSolveStatus solveSt = rkSolveGathered(tiles, YES, res, &rec, &nRec);
-    if (solveSt == RK_SOLVE_NOTILES) { [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return; }
-    if (solveSt == RK_SOLVE_BADREAD) { [self toast:kRKBadReadMsg]; return; }   // never plan on garbage
-
+// real dependency graph. Confirming is the caller's business (runFinished).
++ (BOOL)placeTiles:(NSArray *)tiles solveTiles:(NSArray *)solveTiles res:(RKResult *)res
+               rec:(RKPickTile *)rec count:(int)nRec {
     int bx = 0, bw = 0, by = 0, bh = 0;
-    if (!rkBoardBounds(tiles, &bx, &bw, &by, &bh)) { [self toast:@"보드 크기 못 읽음"]; return; }
+    if (!rkBoardBounds(tiles, &bx, &bw, &by, &bh)) { [self toast:@"보드 크기 못 읽음"]; return NO; }
 
-    NSArray<NSArray *> *sets = rkResolveSetTiles(res, tiles, rec, nRec);
-    if (!sets.count) { [self toast:@"배치할 세트 없음"]; return; }
+    NSArray<NSArray *> *sets = rkResolveSetTiles(res, solveTiles, rec, nRec);
+    if (!sets.count) { [self toast:@"배치할 세트 없음"]; return NO; }
 
     // Full target layout: every set in the solved configuration gets a home,
     // packed left-to-right with one blank column between sets, wrapping rows
@@ -2248,7 +2910,7 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
         }
     }
 
-    if (!targets.count) { [self toast:@"배치할 세트 없음"]; return; }
+    if (!targets.count) { [self toast:@"배치할 세트 없음"]; return NO; }
 
     // Assemble set by set, tile by tile, always reading where tiles ACTUALLY are.
     // The game compacts a row as it applies a move, so a tile can land a column
@@ -2405,7 +3067,7 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
 
         if (over || !plan->qcount) {
             [tm invalidate]; gAutoTimer = nil;
-            [RKOverlay styleAuto:NO];
+            if (!gTurnMode) [RKOverlay styleAuto:NO];
             rkSyncVisuals();
             // Report elapsed time: a turn is on a 30 s clock, so whether a run
             // fits is a measurement, not a guess. The last move was verified
@@ -2425,6 +3087,7 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
                     rkSyncVisuals();
                 });
             }
+            [RKOverlay runFinished:(plan->qcount == 0 && plan->abandoned == 0)];
             return;
         }
         if (!stepped) { rkSyncVisuals(); return; }
@@ -2462,6 +3125,7 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
         [RKOverlay toast:[NSString stringWithFormat:@"배치 중 %d수 (거부 %d) %.1f초 — 세트 %lu개 남음",
                           done, refused, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount]];
     }];
+    return YES;
 }
 + (void)ensure {
     if (gWin) return;
