@@ -458,6 +458,7 @@ static void *adEntry(void *unused) { @autoreleasepool { adWaitAndInit(); } retur
 // reflects sorting/moves; no gGameData capture needed). Must run on the main thread.
 //
 // RK_MATCH_CORE_BEGIN
+enum { RK_ID_CAP_MATCH = 256 };
 // Plain C (no ObjC): the solve call and the tile matcher, kept free of Foundation
 // so a host test can include this region verbatim.
 //
@@ -560,24 +561,110 @@ static int rkPickPlace(const RKResult *r, RKPickTile *pool, int nPool, int *out,
 // stay used. A run's real tile at slot q asks for number base + q, base being the
 // first real tile's number minus its slot (= the run's start). Set s is written to
 // idx[off[s] .. off[s] + len[s]) as pool indices. Returns the sets kept.
+// Board block of every pool tile: tiles on one row in consecutive cells share an id
+// (blank or row change ends a block); rack tiles get -1. blk[] has nPool entries.
+static int rkBlockIds(const RKPickTile *pool, int nPool, int *blk) {
+    int nb = 0;
+    for (int i = 0; i < nPool; i++) blk[i] = -1;
+    for (int i = 0; i < nPool; i++) {
+        if (pool[i].loc != 2 || blk[i] >= 0) continue;
+        // walk left to the block's first tile, then label rightwards
+        int x = pool[i].gx, y = pool[i].gy, found = 1;
+        while (found) {
+            found = 0;
+            for (int k = 0; k < nPool; k++)
+                if (pool[k].loc == 2 && pool[k].gy == y && pool[k].gx == x - 1) { x--; found = 1; break; }
+        }
+        for (found = 1; found; x++) {
+            found = 0;
+            for (int k = 0; k < nPool; k++)
+                if (pool[k].loc == 2 && pool[k].gy == y && pool[k].gx == x) { blk[k] = nb; found = 1; }
+        }
+        nb++;
+    }
+    return nb;
+}
+
+// Slot q of set x as (colour, number, joker); run numbers follow the set's start.
+static void rkSlot(const RKSet *x, int q, int *c, int *n, int *j) {
+    const RKTile *t = &x->t[q];
+    *j = t->joker;
+    if (x->kind == RK_SET_RUN) { *c = x->color & 3; *n = x->num + q; }
+    else                       { *c = t->color & 3; *n = x->num; }
+}
+
+// Pass 1: a solver set whose tiles already stand on the board as one whole block
+// (nothing else in that block) keeps exactly those tiles. Runs must match slot by
+// slot in cell order (a joker stands where it stands); groups in any order. On a
+// match the block's pool indices go to got[] in cell order and are marked used.
+static int rkClaimBlock(const RKSet *x, int nt, RKPickTile *pool, int nPool,
+                        const int *blk, int nb, int *got) {
+    for (int b = 0; b < nb; b++) {
+        int mem[NNUM], m = 0, clash = 0;
+        for (int i = 0; i < nPool; i++)
+            if (blk[i] == b) { if (m >= nt || pool[i].used) { clash = 1; break; } mem[m++] = i; }
+        if (clash || m != nt) continue;
+        for (int a = 1; a < m; a++)                       // cell order
+            for (int k = a; k > 0 && pool[mem[k]].gx < pool[mem[k - 1]].gx; k--) {
+                int t = mem[k]; mem[k] = mem[k - 1]; mem[k - 1] = t;
+            }
+        int ok = 1;
+        if (x->kind == RK_SET_RUN) {
+            for (int q = 0; q < nt && ok; q++) {
+                int c, n, j; rkSlot(x, q, &c, &n, &j);
+                const RKPickTile *t = &pool[mem[q]];
+                ok = j ? t->j : (!t->j && t->c == c && t->n == n);
+            }
+        } else {
+            unsigned char taken[NNUM] = { 0 };
+            for (int q = 0; q < nt && ok; q++) {
+                int c, n, j, hit = 0; rkSlot(x, q, &c, &n, &j);
+                for (int k = 0; k < m && !hit; k++) {
+                    const RKPickTile *t = &pool[mem[k]];
+                    if (!taken[k] && (j ? t->j : (!t->j && t->c == c && t->n == n))) { taken[k] = 1; hit = 1; }
+                }
+                ok = hit;
+            }
+        }
+        if (!ok) continue;
+        for (int k = 0; k < m; k++) { pool[mem[k]].used = 1; got[k] = mem[k]; }
+        return m;
+    }
+    return 0;
+}
+
 static int rkResolvePicks(const RKResult *r, RKPickTile *pool, int nPool,
                           int *idx, int idxCap, int *off, int *len, int setCap) {
     int ns = 0, k = 0;
+    static int blk[RK_ID_CAP_MATCH];
+    int nb = nPool <= RK_ID_CAP_MATCH ? rkBlockIds(pool, nPool, blk) : 0;
+    // Pass 1 first for every set, so no later set can take a tile out of a block
+    // that the solver keeps as it is.
+    static int claimN[RK_MAX_SETS], claim[RK_MAX_SETS][NNUM];
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++) {
+        const RKSet *x = &r->sets[s];
+        const int nt = x->n < NNUM ? x->n : NNUM;
+        claimN[s] = nb ? rkClaimBlock(x, nt, pool, nPool, blk, nb, claim[s]) : 0;
+    }
     for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++) {
         const RKSet *x = &r->sets[s];
         const int nt = x->n < NNUM ? x->n : NNUM;
         const int run = x->kind == RK_SET_RUN;
-        int base = -1;
-        if (run)
-            for (int q = 0; q < nt; q++) if (!x->t[q].joker) { base = x->t[q].num - q; break; }
         int got[NNUM], m = 0, prev = -1;
-        for (int q = 0; q < nt; q++) {
-            const RKTile *t = &x->t[q];
-            int i;
-            if (t->joker)  i = rkPickNear(pool, nPool, 0, 0, 1, prev);
-            else if (run)  i = rkPickNear(pool, nPool, x->color & 3, base < 0 ? t->num : base + q, 0, prev);
-            else           i = rkPickNear(pool, nPool, t->color & 3, x->num, 0, prev);
-            if (i >= 0) { got[m++] = i; prev = i; }
+        if (claimN[s]) {
+            for (int q = 0; q < claimN[s]; q++) got[m++] = claim[s][q];
+        } else {
+            int base = -1;
+            if (run)
+                for (int q = 0; q < nt; q++) if (!x->t[q].joker) { base = x->t[q].num - q; break; }
+            for (int q = 0; q < nt; q++) {
+                const RKTile *t = &x->t[q];
+                int i;
+                if (t->joker)  i = rkPickNear(pool, nPool, 0, 0, 1, prev);
+                else if (run)  i = rkPickNear(pool, nPool, x->color & 3, base < 0 ? t->num : base + q, 0, prev);
+                else           i = rkPickNear(pool, nPool, t->color & 3, x->num, 0, prev);
+                if (i >= 0) { got[m++] = i; prev = i; }
+            }
         }
         if (m >= 3 && ns < setCap && k + m <= idxCap) {
             off[ns] = k; len[ns] = m;
