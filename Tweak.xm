@@ -12,7 +12,7 @@
 #import <dlfcn.h>
 #import <pthread.h>
 #import <mach-o/dyld.h>
-#import "rksolver.h"   // rk_solve(): Den Hertog-Hulshof DP, validated vs oracle
+#import "rksolver.h"   // rk_solve_ex(): Den Hertog-Hulshof DP, validated vs oracle
 
 // ---- Standalone (non-jailbroken) shims ----
 // Injected into a re-signed IPA there is no ElleKit, so the one Substrate entry
@@ -401,42 +401,172 @@ static void adWaitAndInit(void) {
 static void *adEntry(void *unused) { @autoreleasepool { adWaitAndInit(); } return NULL; }
 
 // ================= Solver bridge =================
-// Read the live RmkbGameData into solver inputs and run rk_solve(). Must be
-// called on the Unity/main thread (where reading managed memory is safe).
-// Build solver input directly from the gathered on-screen tiles (always current,
-// reflects sorting/moves; no gGameData capture needed).
-static id rkComputeFromTiles(NSArray<NSDictionary*> *tiles) {
-    if (!tiles.count) return @"타일을 못 읽음 — 매치 화면에서 다시.";
+// Solver input comes straight from the gathered on-screen tiles (always current,
+// reflects sorting/moves; no gGameData capture needed). Must run on the main thread.
+//
+// RK_MATCH_CORE_BEGIN
+// Plain C (no ObjC): the solve call and the tile matcher, kept free of Foundation
+// so a host test can include this region verbatim.
+//
+// RKPickTile is one gathered tile, reduced to what solving and matching read. A
+// pick array holds only the tiles the solver sees, in gather order: board tiles
+// (loc 2) and MY rack tiles (loc 1 and "mine"). src indexes the tile in the
+// gathered NSArray, so a pick maps back to the original dict.
+typedef struct {
+    int c, n, loc;          // colour 0..3, number 1..13, CardLocation (1 rack, 2 board)
+    int gx, gy;             // grid cell; read only for board tiles (else 0)
+    unsigned char j;        // joker
+    unsigned char used;     // taken by rkPickNear in the current pass
+    int src;                // index in the gathered tile array
+} RKPickTile;
+
+// Board tiles are must-use, my rack tiles are extra. Out-of-range faces are not
+// counted. Returns rk_solve_ex's value (rack tiles placed, -1 if infeasible).
+static int rkSolveTiles(const RKPickTile *t, int nt, RKResult *out) {
     int board[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
     memset(board, 0, sizeof(board)); memset(rack, 0, sizeof(rack));
     int jb = 0, jr = 0;
-    for (NSDictionary *t in tiles) {
-        int loc = [t[@"loc"] intValue], color = [t[@"c"] intValue], num = [t[@"n"] intValue];
-        BOOL joker = [t[@"j"] boolValue], mine = [t[@"mine"] boolValue];
-        if (loc == 2) { // Board
-            if (joker) jb++;
-            else if (color >= 0 && color < NCOL && num >= 1 && num <= NNUM) board[color][num]++;
-        } else if (loc == 1 && mine) { // my rack
-            if (joker) jr++;
-            else if (color >= 0 && color < NCOL && num >= 1 && num <= NNUM) rack[color][num]++;
+    for (int i = 0; i < nt; i++) {
+        const int color = t[i].c, num = t[i].n;
+        const int ok = color >= 0 && color < NCOL && num >= 1 && num <= NNUM;
+        if (t[i].loc == 2) {
+            if (t[i].j) jb++; else if (ok) board[color][num]++;
+        } else if (t[i].loc == 1) {
+            if (t[i].j) jr++; else if (ok) rack[color][num]++;
         }
     }
-    // Sanity check the split: a rack far larger than a real hand means opponents'
-    // tiles leaked into the solver input.
-    int nBoard = 0, nMine = 0, nOther = 0;
-    for (NSDictionary *t in tiles) {
-        int loc = [t[@"loc"] intValue];
-        if (loc == 2) nBoard++;
-        else if (loc == 1) ([t[@"mine"] boolValue] ? nMine++ : nOther++);
+    return rk_solve_ex(board, rack, jb, jr, out);
+}
+
+// Choose a physical tile for a solver slot. Rummikub has two of every tile, so a
+// value can match two copies; picking the wrong one makes a set that is already
+// correct on the board move for nothing, or leaves two sets fighting over the
+// same value and the run stalls. Rule, over unused candidates in pool order:
+//   1. a board copy that continues `after` on the board (same row, next column;
+//      only when `after` is itself on the board) wins at once;
+//   2. else the first board copy;
+//   3. else the first copy anywhere.
+// joker != 0 matches any joker (c, n ignored). after is a pool index or -1.
+// Marks the chosen tile used and returns its pool index, or -1.
+static int rkPickNear(RKPickTile *pool, int nPool, int c, int n, int joker, int after) {
+    int ar = INT_MIN, ax = INT_MIN;
+    if (after >= 0 && after < nPool && pool[after].loc == 2) { ar = pool[after].gy; ax = pool[after].gx; }
+    const int nx = (int)((unsigned)ax + 1u);    // ax + 1 with wrap-around, no UB
+    int board = -1, any = -1;
+    for (int i = 0; i < nPool; i++) {
+        const RKPickTile *t = &pool[i];
+        if (t->used) continue;
+        if (joker) { if (!t->j) continue; }
+        else if (t->j || t->c != c || t->n != n) continue;
+        const int onBoard = t->loc == 2;
+        if (onBoard && ar != INT_MIN && t->gy == ar && t->gx == nx) { pool[i].used = 1; return i; }
+        if (onBoard && board < 0) board = i;
+        if (any < 0) any = i;
     }
+    const int best = board >= 0 ? board : any;
+    if (best >= 0) pool[best].used = 1;
+    return best;
+}
 
+// My rack tiles out of a pick array, in order (the pool the overlay rings from).
+static int rkRackPool(const RKPickTile *all, int n, RKPickTile *out) {
+    int k = 0;
+    for (int i = 0; i < n; i++) if (all[i].loc == 1) { out[k] = all[i]; out[k].used = 0; k++; }
+    return k;
+}
 
-    static char place[4096], sets[8000];
-    int placed = rk_solve(board, rack, jb, jr, place, sizeof(place), sets, sizeof(sets));
-    if (placed < 0) return @{ @"error": @"보드를 유효하게 배열할 수 없음." };
-    return @{ @"placed": @(placed),
-              @"place": [NSString stringWithUTF8String:place],
-              @"sets":  [NSString stringWithUTF8String:sets] };
+// The rack tiles to ring: one pick per entry of r->place, in its order (colour,
+// then number). Writes pool indices of the tiles found to out[0..cap).
+static int rkPickPlace(const RKResult *r, RKPickTile *pool, int nPool, int *out, int cap) {
+    int k = 0;
+    for (int q = 0; q < r->nPlace && q < RK_MAX_PLACE; q++) {
+        const RKTile *p = &r->place[q];
+        if (p->color < 0 || p->color >= NCOL) continue;
+        const int i = rkPickNear(pool, nPool, p->color, p->num, 0, -1);
+        if (i >= 0 && k < cap) out[k++] = i;
+    }
+    return k;
+}
+
+// Concrete tiles for every solver set, in r->sets order. Per set, each slot takes
+// one tile with rkPickNear, chained on the last tile found (a slot with no match
+// is skipped); a set is kept only with >= 3 tiles. Tiles taken for a dropped set
+// stay used. A run's real tile at slot q asks for number base + q, base being the
+// first real tile's number minus its slot (= the run's start). Set s is written to
+// idx[off[s] .. off[s] + len[s]) as pool indices. Returns the sets kept.
+static int rkResolvePicks(const RKResult *r, RKPickTile *pool, int nPool,
+                          int *idx, int idxCap, int *off, int *len, int setCap) {
+    int ns = 0, k = 0;
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++) {
+        const RKSet *x = &r->sets[s];
+        const int nt = x->n < NNUM ? x->n : NNUM;
+        const int run = x->kind == RK_SET_RUN;
+        int base = -1;
+        if (run)
+            for (int q = 0; q < nt; q++) if (!x->t[q].joker) { base = x->t[q].num - q; break; }
+        int got[NNUM], m = 0, prev = -1;
+        for (int q = 0; q < nt; q++) {
+            const RKTile *t = &x->t[q];
+            int i;
+            if (t->joker)  i = rkPickNear(pool, nPool, 0, 0, 1, prev);
+            else if (run)  i = rkPickNear(pool, nPool, x->color & 3, base < 0 ? t->num : base + q, 0, prev);
+            else           i = rkPickNear(pool, nPool, t->color & 3, x->num, 0, prev);
+            if (i >= 0) { got[m++] = i; prev = i; }
+        }
+        if (m >= 3 && ns < setCap && k + m <= idxCap) {
+            off[ns] = k; len[ns] = m;
+            for (int q = 0; q < m; q++) idx[k++] = got[q];
+            ns++;
+        }
+    }
+    return ns;
+}
+// RK_MATCH_CORE_END
+
+// Grow-only scratch arrays for the bridge (main thread only, never shrunk).
+static void *rkScratch(void **buf, int *cap, int n, size_t elem) {
+    if (n <= *cap) return *buf;
+    void *p = realloc(*buf, (size_t)n * elem);
+    if (!p) return NULL;
+    *buf = p; *cap = n;
+    return p;
+}
+
+// The one solver result the overlay and AUTO read. Filled and consumed within a
+// single main-thread call (refresh / autoTap); nothing keeps a pointer into it past
+// that call, so the next solve may overwrite it.
+static RKResult gBridgeRes;
+
+typedef enum { RK_SOLVE_NOTILES, RK_SOLVE_INFEASIBLE, RK_SOLVE_OK } RKSolveStatus;
+
+// One pass over the gathered tiles into a pick array (*outRec, *outN; owned here and
+// valid until the next call), then one rk_solve_ex into *res. grid: also read the
+// board tiles' gx/gy (the set matcher needs them; the rack overlay does not).
+// RK_SOLVE_INFEASIBLE leaves res empty (placed -1, no sets, nothing to place).
+static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, RKResult *res,
+                                     RKPickTile **outRec, int *outN) {
+    static void *sBuf = NULL; static int sCap = 0;
+    *outRec = NULL; *outN = 0;
+    if (!tiles.count) return RK_SOLVE_NOTILES;
+    RKPickTile *rec = (RKPickTile *)rkScratch(&sBuf, &sCap, (int)MIN(tiles.count, (NSUInteger)INT_MAX),
+                                              sizeof(RKPickTile));
+    int n = 0;
+    if (rec) {
+        int i = 0;
+        for (NSDictionary *t in tiles) {
+            const int loc = [t[@"loc"] intValue];
+            if (loc == 2 || (loc == 1 && [t[@"mine"] boolValue])) {
+                RKPickTile *p = &rec[n++];
+                p->c = [t[@"c"] intValue]; p->n = [t[@"n"] intValue]; p->j = [t[@"j"] boolValue] ? 1 : 0;
+                p->loc = loc; p->used = 0; p->src = i;
+                p->gx = (grid && loc == 2) ? [t[@"gx"] intValue] : 0;
+                p->gy = (grid && loc == 2) ? [t[@"gy"] intValue] : 0;
+            }
+            if (++i >= sCap) break;
+        }
+    }
+    *outRec = rec; *outN = n;
+    return rkSolveTiles(rec, n, res) < 0 ? RK_SOLVE_INFEASIBLE : RK_SOLVE_OK;
 }
 
 // ================= Tile gather (screen coords via Unity camera) =================
@@ -1303,48 +1433,6 @@ static void rkLoadAutoTick(void) {
     gRobotMode = [[NSUserDefaults standardUserDefaults] boolForKey:kRobotKey];
 }
 
-// tile colour index -> UIColor / dark-text flag
-static int rkColorIndex(NSString *name) {
-    if ([name isEqualToString:@"Black"]) return 0;
-    if ([name isEqualToString:@"Blue"]) return 1;
-    if ([name isEqualToString:@"Red"]) return 2;
-    if ([name isEqualToString:@"Yellow"]) return 3;
-    return -1;
-}
-// A tile chip: colour c (or -1 joker), number n (0=none). Returns a UILabel.
-// find an unused tile in `pool` matching (c,n) [or joker]; prefer loc==preferLoc.
-// Choose a physical tile for a solver slot. Rummikub has two of every tile, so a
-// value can match two copies; picking the wrong one makes a set that is already
-// correct on the board move for nothing, or leaves two sets fighting over the
-// same value and the run stalls. When a previous tile of this set is given,
-// prefer the copy that continues from it on the board (same row, next column) —
-// that keeps an already-formed run/group assigned to itself. Otherwise prefer any
-// board copy over a rack copy.
-static NSMutableDictionary *rkTakeNear(NSMutableArray *pool, int c, int n, BOOL joker,
-                                       NSDictionary *after) {
-    NSMutableDictionary *adj = nil, *board = nil, *any = nil;
-    int ar = after && [after[@"loc"] intValue] == 2 ? [after[@"gy"] intValue] : INT_MIN;
-    int ax = after && [after[@"loc"] intValue] == 2 ? [after[@"gx"] intValue] : INT_MIN;
-    for (NSMutableDictionary *t in pool) {
-        if ([t[@"used"] boolValue]) continue;
-        if (joker) { if (![t[@"j"] boolValue]) continue; }
-        else { if ([t[@"j"] boolValue]) continue;
-               if ([t[@"c"] intValue] != c || [t[@"n"] intValue] != n) continue; }
-        BOOL onBoard = [t[@"loc"] intValue] == 2;
-        if (onBoard && ar != INT_MIN &&
-            [t[@"gy"] intValue] == ar && [t[@"gx"] intValue] == ax + 1) { adj = t; break; }
-        if (onBoard && !board) board = t;
-        if (!any) any = t;
-    }
-    NSMutableDictionary *best = adj ?: board ?: any;
-    if (best) best[@"used"] = @YES;
-    return best;
-}
-static NSMutableDictionary *rkTake(NSMutableArray *pool, int c, int n, BOOL joker, int preferLoc) {
-    (void)preferLoc;
-    return rkTakeNear(pool, c, n, joker, nil);
-}
-
 // A floating control: tap to act, drag to move it out of the way.
 static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
                               id target, SEL action) {
@@ -1378,26 +1466,25 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
     NSArray *tiles = rkGatherTiles(H, scale);
     if (!tiles.count) { [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"]; return; }
-    id res = rkComputeFromTiles(tiles);
-    if (![res isKindOfClass:[NSDictionary class]]) { [self toast:[res description]]; return; }
-
-    // Match against a fresh pass over MY rack only, so a tile is ringed where it
-    // sits in the hand rather than wherever else that face value appears.
-    NSMutableArray *rackPool = [NSMutableArray array];
-    for (NSDictionary *t in tiles)
-        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue])
-            [rackPool addObject:[t mutableCopy]];
-
-    NSMutableArray *hi = [NSMutableArray array];
-    for (NSString *line in [res[@"place"] componentsSeparatedByString:@"\n"]) {
-        NSRange colon = [line rangeOfString:@":"]; if (colon.location == NSNotFound) continue;
-        int ci = rkColorIndex([line substringToIndex:colon.location]);
-        for (NSString *tok in [[line substringFromIndex:colon.location+1] componentsSeparatedByString:@" "]) {
-            if (!tok.length) continue;
-            NSMutableDictionary *td = rkTake(rackPool, ci, tok.intValue, NO, 1);
-            if (td) [hi addObject:@{ @"p": td[@"p"], @"color": [UIColor cyanColor] }];
-        }
+    // An infeasible board gives an empty result (nothing to place), which rings
+    // nothing and says so below - what the user saw before as well.
+    RKResult *res = &gBridgeRes;
+    RKPickTile *rec = NULL; int nRec = 0;
+    if (rkSolveGathered(tiles, NO, res, &rec, &nRec) == RK_SOLVE_NOTILES) {
+        [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return;
     }
+
+    // Match against MY rack only, so a tile is ringed where it sits in the hand
+    // rather than wherever else that face value appears.
+    static void *sRack = NULL; static int sRackCap = 0;
+    RKPickTile *rack = (RKPickTile *)rkScratch(&sRack, &sRackCap, MAX(nRec, 1), sizeof(RKPickTile));
+    int nRack = rack ? rkRackPool(rec, nRec, rack) : 0;
+    static int pick[RK_MAX_PLACE];
+    int nPick = rkPickPlace(res, rack, nRack, pick, RK_MAX_PLACE);
+    NSMutableArray *hi = [NSMutableArray arrayWithCapacity:(NSUInteger)nPick];
+    UIColor *cyan = [UIColor cyanColor];
+    for (int k = 0; k < nPick; k++)
+        [hi addObject:@{ @"p": tiles[(NSUInteger)rack[pick[k]].src][@"p"], @"color": cyan }];
 
     gDraw.highlights = hi; gDraw.hidden = NO; [gDraw setNeedsDisplay];
     [self toast:hi.count ? [NSString stringWithFormat:@"낼 수 있는 타일 %lu장", (unsigned long)hi.count]
@@ -1519,48 +1606,20 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
 // the board coordinate convention for auto-place — read-only, on the tile-gather
 // path that SOLVE already exercises (no extra hooks; hooking the move path and
 // deep-dumping generic-heavy classes both destabilised the game when tried).
-// Resolve the solver's textual sets into the concrete tiles that will form them,
-// reusing the same matcher the overlay used for its lines. Returns an array of
-// arrays of tile dicts (board tiles preferred, so we move as few as possible).
-+ (NSArray<NSArray *> *)resolveSets:(id)res tiles:(NSArray *)tiles {
-    NSMutableArray *pool = [NSMutableArray array];
-    for (NSDictionary *t in tiles) {
-        int loc = [t[@"loc"] intValue];
-        if (loc == 2 || (loc == 1 && [t[@"mine"] boolValue])) [pool addObject:[t mutableCopy]];
-    }
-    NSMutableArray *sets = [NSMutableArray array];
-    for (NSString *raw in [res[@"sets"] componentsSeparatedByString:@"\n"]) {
-        NSString *s = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-        if (!s.length) continue;
-        NSArray *parts = [s componentsSeparatedByString:@":"]; if (parts.count < 2) continue;
-        NSArray *head = [parts[0] componentsSeparatedByString:@" "];
-        NSArray *toks = [[parts[1] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]]
-                          componentsSeparatedByString:@" "];
-        NSMutableArray *set = [NSMutableArray array];
-        if ([head[0] isEqualToString:@"RUN"]) {
-            int ci = rkColorIndex(head[1]);
-            int base = -1;
-            for (int i = 0; i < (int)toks.count; i++)
-                if (![toks[i] isEqualToString:@"J"]) { base = [toks[i] intValue] - i; break; }
-            NSMutableDictionary *prev = nil;
-            for (int i = 0; i < (int)toks.count; i++) {
-                NSMutableDictionary *td = [toks[i] isEqualToString:@"J"]
-                    ? rkTakeNear(pool, 0, 0, YES, prev)
-                    : rkTakeNear(pool, ci, (base < 0 ? [toks[i] intValue] : base + i), NO, prev);
-                if (td) { [set addObject:td]; prev = td; }
-            }
-        } else {
-            int num = [head[1] intValue];
-            NSMutableDictionary *prev = nil;
-            for (NSString *t in toks) {
-                if (!t.length) continue;
-                NSMutableDictionary *td = [t isEqualToString:@"J"]
-                    ? rkTakeNear(pool, 0, 0, YES, prev)
-                    : rkTakeNear(pool, rkColorIndex(t), num, NO, prev);
-                if (td) { [set addObject:td]; prev = td; }
-            }
-        }
-        if (set.count >= 3) [sets addObject:set];
+// Resolve the solver's sets into the concrete tiles that will form them (see
+// rkResolvePicks). Returns an array of arrays of the gathered tile dicts
+// themselves (board tiles preferred, so we move as few as possible). pool is the
+// pick array rkSolveGathered built from `tiles` for this result.
+static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles,
+                                             RKPickTile *pool, int nPool) {
+    static int idx[RK_MAX_SETS * NNUM], off[RK_MAX_SETS], len[RK_MAX_SETS];
+    for (int i = 0; i < nPool; i++) pool[i].used = 0;
+    int ns = rkResolvePicks(res, pool, nPool, idx, RK_MAX_SETS * NNUM, off, len, RK_MAX_SETS);
+    NSMutableArray *sets = [NSMutableArray arrayWithCapacity:(NSUInteger)ns];
+    for (int s = 0; s < ns; s++) {
+        NSMutableArray *set = [NSMutableArray arrayWithCapacity:(NSUInteger)len[s]];
+        for (int k = 0; k < len[s]; k++) [set addObject:tiles[(NSUInteger)pool[idx[off[s] + k]].src]];
+        [sets addObject:set];
     }
     return sets;
 }
@@ -1594,33 +1653,18 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
     NSArray *tiles = rkGatherTiles(H, scale);
     if (!tiles.count) { [self toast:@"타일을 못 읽음 — 매치 화면에서"]; return; }
-    id res = rkComputeFromTiles(tiles);
-    if (![res isKindOfClass:[NSDictionary class]]) { [self toast:[res description]]; return; }
-
-    // ---- detailed diagnostics: what the solver sees + decides ----
-    {
-        static const char *CC[4] = { "K", "Bl", "R", "Y" };
-        NSMutableArray *hs = [NSMutableArray array], *bs2 = [NSMutableArray array];
-        for (NSDictionary *t in tiles) {
-            int c = [t[@"c"] intValue], n = [t[@"n"] intValue]; BOOL j = [t[@"j"] boolValue];
-            NSString *lab = j ? @"JK" : [NSString stringWithFormat:@"%s%d", (c>=0&&c<4)?CC[c]:"?", n];
-            if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue]) [hs addObject:lab];
-            else if ([t[@"loc"] intValue] == 2)
-                [bs2 addObject:[NSString stringWithFormat:@"%@@(%@,%@)", lab, t[@"gx"], t[@"gy"]]];
-        }
-
-
-
-
+    // An infeasible board gives an empty result: no sets, so this falls through to
+    // the "no sets" toast below, as before.
+    RKResult *res = &gBridgeRes;
+    RKPickTile *rec = NULL; int nRec = 0;
+    if (rkSolveGathered(tiles, YES, res, &rec, &nRec) == RK_SOLVE_NOTILES) {
+        [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return;
     }
 
     int bx = 0, bw = 0, by = 0, bh = 0;
     if (!rkBoardBounds(tiles, &bx, &bw, &by, &bh)) { [self toast:@"보드 크기 못 읽음"]; return; }
-    int maxY = by - 1;
-    for (NSDictionary *t in tiles)
-        if ([t[@"loc"] intValue] == 2) maxY = MAX(maxY, [t[@"gy"] intValue]);
 
-    NSArray<NSArray *> *sets = [self resolveSets:res tiles:tiles];
+    NSArray<NSArray *> *sets = rkResolveSetTiles(res, tiles, rec, nRec);
     if (!sets.count) { [self toast:@"배치할 세트 없음"]; return; }
 
     // Full target layout: every set in the solved configuration gets a home,
@@ -1751,20 +1795,6 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
         }
     }
 
-    // Full plan: every intended move, with its tiles and destination.
-    {
-        static const char *CC[4] = { "K", "Bl", "R", "Y" };
-        for (NSUInteger i = 0; i < targets.count; i++) {
-            NSDictionary *m = targets[i];
-            NSMutableString *w = [NSMutableString string];
-            for (NSDictionary *t in m[@"tiles"]) {
-                int c = [t[@"c"] intValue], n = [t[@"n"] intValue];
-                [w appendFormat:@"%@%@ ", [t[@"loc"] intValue]==1 ? @"rack:" : @"board:",
-                 [t[@"j"] boolValue] ? @"JK" : [NSString stringWithFormat:@"%s%d",(c>=0&&c<4)?CC[c]:"?",n]];
-            }
-
-        }
-    }
     if (!targets.count) { [self toast:@"배치할 세트 없음"]; return; }
 
     // Assemble set by set, tile by tile, always reading where tiles ACTUALLY are.
@@ -1874,7 +1904,7 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
         // Stall watch: if the exact same move keeps being issued (mv.rep counts
         // the repeats, kept by rkAutoStep whether or not logging is on), dump the
         // plan so we can see whether two sets are fighting over a duplicate value
-        // (the solver names tiles by colour+number; rkTake picks a copy greedily).
+        // (the solver names tiles by colour+number; rkPickNear picks a copy greedily).
         if (mv.rep == 6 && rkLogOn()) {
             RKLOG(@"[STALL] move repeated; remaining %lu sets:", (unsigned long)plan->qcount);
             for (int q = 0; q < plan->qcount; q++) {
