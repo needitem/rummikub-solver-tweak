@@ -1310,6 +1310,8 @@ typedef struct {
     int abandoned;                 // sets popped without ending complete and clean
     int evN;                       // events of the last rkAutoStep call (may exceed RK_EV_CAP)
     int evSet[RK_EV_CAP], evKind[RK_EV_CAP];
+    int growTried;                 // the move out now aims at the row just past the board
+    int noGrow;                    // such a move was refused: the board will not grow this run
 } RKPlan;
 
 typedef struct {
@@ -1418,18 +1420,20 @@ static int rkRunEndingAt(const RKLiveIndex *L, const int *ids, int n, int i) {
     return i - st + 1;
 }
 
-// A strip for a new set: an untouched row first (next to the existing content),
-// else `need`+1 free cells with a blank on the left, else 2. Rows go at most one
-// past the board — the game grows the board to meet a tile dropped there and
-// refuses anything further.
+// A strip for a new set, inside the board first: an untouched row, else `need`+1
+// free cells with a blank on the left, else 2. Only then (grow = 1) the row just
+// past the board — the game grows the board to meet a tile dropped there, but only
+// up to its own maximum height, and refuses anything further (measured: a board
+// at rows 100..106 refused every drop on row 107, so the run then stops growing,
+// see RKPlan.noGrow).
 // clean = 1 asks for clean strips only: the untouched row, or `need` cells free
 // with a blank or the board edge on both sides (the strip must fit inside the
 // board, so the cell after it is a real blank or the edge). The cramped last pass
 // is skipped — it can start a set right against the next block. Relocations use
 // clean strips; seeding keeps the last resort.
-static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int *ox, int *oy) {
+static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int grow, int *ox, int *oy) {
     int bx = L->bx, by = L->by, bw = L->bw, bh = L->bh;
-    for (int r = 0; r <= bh; r++)
+    for (int r = 0; r < bh; r++)
         if (!rkRowHas(L, r)) {
             *ox = L->leftmost; *oy = by + r;
             if (clean && (*ox < bx || *ox + need > bx + bw)) *ox = bx;
@@ -1437,7 +1441,7 @@ static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int *ox, int *
         }
     for (int pass = 0; pass < (clean ? 1 : 2); pass++) {
         int want = pass == 0 ? need : 1;
-        for (int r = 0; r <= bh; r++)
+        for (int r = 0; r < bh; r++)
             for (int c = 0; c < bw; c++) {
                 if (clean && c + need > bw) continue;
                 if (rkOccupied(L, bx + c - 1, by + r)) continue;
@@ -1447,6 +1451,11 @@ static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int *ox, int *
                 if (!room) continue;
                 *ox = bx + c; *oy = by + r; return 1;
             }
+    }
+    if (grow && !rkRowHas(L, bh)) {
+        *ox = L->leftmost; *oy = by + bh;
+        if (clean && (*ox < bx || *ox + need > bx + bw)) *ox = bx;
+        return 1;
     }
     return 0;
 }
@@ -1502,6 +1511,8 @@ static void rkAutoFeedback(RKPlan *P, int set, int refused) {
     if (!P || set < 0 || set >= P->nsets) return;
     RKSetState *st = &P->sets[set].st;
     st->lastRefused = refused ? 1 : 0;
+    if (refused && P->growTried) P->noGrow = 1;      // the board is at its full height
+    P->growTried = 0;
     if (refused && st->lastHist > 0 && st->lastHist <= st->nHist && st->lastHist <= RK_SIGMEM)
         st->hist[st->lastHist - 1].refused++;
 }
@@ -1534,7 +1545,7 @@ static int rkPendVerify(const RKPending *pd, const RKLiveIndex *L) {
 // The set's largest run already side by side (board or rack), aimed at a free
 // strip, leaving a cell in front of it for what goes before. This is the seed
 // move; clean selects rkFreeStrip's clean-only mode.
-static int rkSeedMove(const RKLiveIndex *L, const int *ids, int n, int clean,
+static int rkSeedMove(const RKLiveIndex *L, const int *ids, int n, int clean, int grow,
                       int *start, int *len, int *tx, int *ty) {
     int bestI = 0, bestL = 0;
     for (int i = 0; i < n; i++) {
@@ -1543,7 +1554,7 @@ static int rkSeedMove(const RKLiveIndex *L, const int *ids, int n, int clean,
     }
     if (bestL < 1) { bestL = 1; bestI = 0; }
     int fx, fy;
-    if (!rkFreeStrip(L, n, clean, &fx, &fy)) return 0;
+    if (!rkFreeStrip(L, n, clean, grow, &fx, &fy)) return 0;
     *start = bestI; *len = bestL;
     *tx = fx + (bestI > 0 ? 1 : 0); *ty = fy;   // leave a cell for what goes before
     return 1;
@@ -1610,14 +1621,14 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
             // carrying the whole block is a gesture a player can make — once, to a
             // clean strip. No clean strip, or dirty again afterwards: give up.
             int fx, fy;
-            if (st->wholeMoved || !rkFreeStrip(L, n, 1, &fx, &fy)) {
+            if (st->wholeMoved || !rkFreeStrip(L, n, 1, !P->noGrow, &fx, &fy)) {
                 rkGiveUp(P, si, RK_EV_GIVEUP_DIRTY, idle); continue;
             }
             st->wholeMoved = 1;
             start = 0; len = n; tx = fx; ty = fy; attach = -1; esc = 2;
         } else if (robot && coreLen == 0) {
             int fx, fy;
-            if (!rkFreeStrip(L, n, 0, &fx, &fy)) { rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue; }
+            if (!rkFreeStrip(L, n, 0, !P->noGrow, &fx, &fy)) { rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue; }
             start = 0; len = n; tx = fx; ty = fy; attach = -1;
         } else {
             // Anchor watch: compared against this set's anchor from its last pass.
@@ -1647,7 +1658,7 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
                 }
             } else {
                 // Seed the set: the largest run it already has, moved somewhere stable.
-                if (!rkSeedMove(L, ids, n, 0, &start, &len, &tx, &ty)) {
+                if (!rkSeedMove(L, ids, n, 0, !P->noGrow, &start, &len, &tx, &ty)) {
                     rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue;
                 }
                 attach = -1;
@@ -1671,7 +1682,7 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
                 // very move that stalled (a seed already aimed there), this is its
                 // one retry; rkHistBlocked stops a third attempt of a refused move.
                 st->stallReloc = 1;
-                if (rkSeedMove(L, ids, n, 1, &s2, &l2, &x2, &y2) &&
+                if (rkSeedMove(L, ids, n, 1, !P->noGrow, &s2, &l2, &x2, &y2) &&
                     !rkHistBlocked(st, s2, l2, x2, y2)) ok = 1;
             }
             if (!ok) { rkGiveUp(P, si, RK_EV_GIVEUP_STALL, idle); continue; }   // escalation 2
@@ -1696,6 +1707,7 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
         st->hasSig = 1; st->sigTx = tx; st->sigTy = ty; st->sigAttach = attach;
         st->sigStart = start; st->sigLen = len; st->sigN = rep;
 
+        P->growTried = ty >= L->by + L->bh;
         mv->set = si; mv->start = start; mv->len = len;
         mv->tx = tx; mv->ty = ty; mv->attach = attach;
         mv->coreI = coreI; mv->coreLen = coreLen; mv->coreRow = coreRow;
@@ -3119,7 +3131,11 @@ static int rkMyRackCount(NSArray *tiles) {
             if (moved >= 0) {
                 int pset = pend->set;
                 pend->n = 0;
+                int couldGrow = !plan->noGrow;
                 rkAutoFeedback(plan, pset, !moved);
+                if (couldGrow && plan->noGrow)
+                    RKLOG(@"[grow] board kept rows %d..%d: no more drops past it this run",
+                          L->by, L->by + L->bh - 1);
                 if (moved) { done++; idle = 0; }
                 else {
                     refused++; idle++;
