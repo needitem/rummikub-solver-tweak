@@ -2651,6 +2651,47 @@ static BOOL rkBecomeMaster(void) {
     return ok;
 }
 
+// Force my turn by writing CurrentSeat on BaseGameData to my seat index.
+// The seat is the int field inside the client object returned by ClientBySeat/Index.
+static void rkForceMyTurn(void) {
+    void *gd = rkGameData();
+    if (!gd || !f_class_get_fields || !f_field_get_name || !f_field_get_offset) return;
+
+    // Find CurrentSeat and TurnOrder offsets on BaseGameData
+    static size_t sSeatOff = 0, sOrderOff = 0;
+    static BOOL sResolved = NO;
+    if (!sResolved) {
+        void *cls = f_class_from_name(gAsmImg, "", "BaseGameData");
+        if (!cls) return;
+        const RKFieldSpec fs[] = {
+            {"CurrentSeat", &sSeatOff}, {"TurnOrder", &sOrderOff}, {NULL, NULL}
+        };
+        rkResolveFields(cls, fs);
+        sResolved = YES;
+        RKLOG(@"[rig] CurrentSeat@0x%zx TurnOrder@0x%zx", sSeatOff, sOrderOff);
+    }
+    if (!sSeatOff) return;
+
+    // Find my seat: get my client, read its Seat field
+    void *myClient = rkMyClient();
+    if (!myClient) { RKLOG(@"[rig] can't find my client for seat"); return; }
+    // Seat field on the client
+    static size_t sClientSeat = 0; static BOOL sClientResolved = NO;
+    if (!sClientResolved) {
+        void *ccls = f_object_get_class(myClient);
+        const RKFieldSpec cfs[] = { {"Seat", &sClientSeat}, {NULL, NULL} };
+        rkResolveFields(ccls, cfs);
+        sClientResolved = YES;
+        RKLOG(@"[rig] client Seat@0x%zx", sClientSeat);
+    }
+    int mySeat = sClientSeat ? *(int *)((char *)myClient + sClientSeat) : 0;
+
+    int curSeat = *(int *)((char *)gd + sSeatOff);
+    if (curSeat == mySeat) { RKLOG(@"[rig] already my turn (seat %d)", mySeat); return; }
+    *(int *)((char *)gd + sSeatOff) = mySeat;
+    RKLOG(@"[rig] forced CurrentSeat %d -> %d (my seat)", curSeat, mySeat);
+}
+
 static void rkRigMyHand(void) {
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved) return;
     if (!gView) gView = rkFindObject(gAsmImg, "", "RmkbGameView3D");
@@ -2662,6 +2703,7 @@ static void rkRigMyHand(void) {
 
     if (!gMyID) { RKLOG(@"[rig] no myID yet"); return; }
     rkBecomeMaster();
+    rkForceMyTurn();
 
     NSMutableArray *myCards = [NSMutableArray array];
     for (size_t i = 0; i < cnt; i++) {
