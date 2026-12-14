@@ -27,14 +27,16 @@
 #import <objc/runtime.h>
 
 // Leaves a trail in the app's own Documents so a launch failure can be diagnosed
-// on a device with no SSH — the container is readable over devicectl.
+// on a device with no SSH — the container is readable over devicectl. Only the
+// latest launch is kept: the first stage ("ctor") starts the file over, so the
+// last line shows how far that launch got.
 static void rkBoot(const char *stage) {
     @autoreleasepool {
         NSString *p = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]
                         stringByAppendingPathComponent:@"rk_boot.log"];
         NSString *line = [NSString stringWithFormat:@"%.3f %s\n",
                           [NSDate date].timeIntervalSince1970, stage];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:p];
+        NSFileHandle *fh = strcmp(stage, "ctor") == 0 ? nil : [NSFileHandle fileHandleForWritingAtPath:p];
         if (!fh) { [line writeToFile:p atomically:NO encoding:NSUTF8StringEncoding error:nil]; return; }
         @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
         @finally { [fh closeFile]; }
@@ -938,6 +940,7 @@ static void ensureHooksMainThread(void) {
 // rkLogOn() is the same decision RKLOG makes, exposed so a caller can skip
 // building a diagnostic string nobody will write. Decided once per process.
 static NSString *gLogPath = nil;
+static NSString *gLastExec = nil;   // the last auto move, printed only if refused
 static BOOL rkLogOn(void) {
     static int on = -1;
     if (on < 0) {
@@ -2074,8 +2077,13 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
             OFF.cv_Color, OFF.cv_NumericValue, OFF.cv_IsJoker, OFF.cvHow ? OFF.cvHow : '?',
             OFF.cvEmbedded ? "embedded" : "ref", (unsigned long)res.count,
             nBoard, nRack, nOther, nJoker, nMine, myID ? "found" : "none"];
-        static NSString *lastSum = nil;
-        if (![sum isEqualToString:lastSum]) { lastSum = sum; RKLOG(@"%@", sum); }
+        // Logged only while the read looks off (no tiles, my id not found, or none
+        // of the rack tiles mine), and once when it comes back to normal.
+        static NSString *lastSum = nil; static BOOL lastBad = NO;
+        BOOL bad = !res.count || !myID || (nRack > 0 && nMine == 0);
+        if (bad && ![sum isEqualToString:lastSum]) RKLOG(@"%@", sum);
+        else if (!bad && lastBad) RKLOG(@"[read] back to normal: %@", sum);
+        lastSum = sum; lastBad = bad;
     }
     return res;
 }
@@ -2247,16 +2255,19 @@ static void *rkGameData(void) {
         }
     for (int a = 0; a < nc; a++) {
         void *gd = rkGDRead(cand[a].cls, cand[a].off);
-        RKLOG(@"[turn] gamedata candidate %s.%s score=%d -> %s", cand[a].cn, cand[a].fn ?: "?",
-              cand[a].score, gd ? "live" : "null");
         if (!gd) continue;
         gGDHolderCls = cand[a].cls; gGDHolderOff = cand[a].off;
-        RKLOG(@"[turn] gamedata from %s.%s @0x%zx", cand[a].cn, cand[a].fn ?: "?", cand[a].off);
-        static BOOL dumped = NO;
-        if (!dumped) { dumped = YES; rkLogClassChain("gamedata", f_object_get_class(gd)); }
         return gd;
     }
-    if (!nc) RKLOG(@"[turn] no MonoBehaviour field of type BaseGameData found");
+    // Logged only when nothing usable was found, once per change.
+    static int lastNc = -1;
+    if (nc != lastNc) {
+        lastNc = nc;
+        if (!nc) RKLOG(@"[turn] no MonoBehaviour field of type BaseGameData found");
+        for (int a = 0; a < nc; a++)
+            RKLOG(@"[turn] gamedata candidate %s.%s score=%d is null", cand[a].cn,
+                  cand[a].fn ?: "?", cand[a].score);
+    }
     return NULL;
 }
 
@@ -2293,8 +2304,10 @@ static NSString *rkClientID(void *client) {
             }
         }
         sOff = best;
-        RKLOG(@"[turn] client id field @0x%zx (rank %d)", sOff, bestRank);
-        rkLogClassChain("client", f_object_get_class(client));
+        if (!sOff) {
+            RKLOG(@"[turn] client id field not found");
+            rkLogClassChain("client", f_object_get_class(client));
+        }
     }
     if (!sOff) return nil;
     void *s = *(void **)((char *)client + sOff);
@@ -2415,7 +2428,7 @@ static int rkFirstMeldPending(void) {
         void *cls = f_class_from_name(gAsmImg, "", "RmkbGameClient");
         const RKFieldSpec fs[] = { {"FirstMeldPlaced", &sOff}, {NULL, NULL} };
         if (rkResolveFields(cls, fs) != 1) sOff = 0;
-        RKLOG(@"[turn] FirstMeldPlaced @0x%zx", sOff);
+        if (!sOff) RKLOG(@"[turn] FirstMeldPlaced not found: first meld treated as pending");
     }
     if (!sOff) return -1;
     void *me = rkMyClient();
@@ -2464,7 +2477,9 @@ static BOOL rkFireTurnMove(const char *typeName, int fallback) {
         const RKFieldSpec fs[] = { {"TypeOfMove", &sType}, {"MoveMakingSeat", &sSeat}, {NULL, NULL} };
         int got = rkResolveFields(bm, fs);
         if (!sType) got = 0;
-        RKLOG(@"[turn] BaseMovesData TypeOfMove@0x%zx MoveMakingSeat@0x%zx (%d)", sType, sSeat, got);
+        if (got != 2)
+            RKLOG(@"[turn] BaseMovesData TypeOfMove@0x%zx MoveMakingSeat@0x%zx (%d of 2 found)",
+                  sType, sSeat, got);
     }
     if (!sType || !f_object_new || !f_class_get_method_from_name || !f_runtime_invoke) return NO;
     void *cls = f_class_from_name(gAsmImg, "", "RmkbMovesData");
@@ -2475,9 +2490,9 @@ static BOOL rkFireTurnMove(const char *typeName, int fallback) {
     if (ctor) { void *exc = NULL; f_runtime_invoke(ctor, md, NULL, &exc); if (exc) return NO; }
     int type = rkMoveTypeValue(typeName, fallback);
     *(int *)((char *)md + sType) = type;
-    RKLOG(@"[turn] fire %s (TypeOfMove=%d, seat left at ctor default %d)", typeName, type,
-          sSeat ? *(int *)((char *)md + sSeat) : -1);
-    return rkApplyMove(md);
+    BOOL ok = rkApplyMove(md);
+    if (!ok) RKLOG(@"[turn] %s not fired (TypeOfMove=%d)", typeName, type);
+    return ok;
 }
 
 // ================= On-screen overlay (button + result panel) =================
@@ -2809,7 +2824,8 @@ static int rkMyRackCount(NSArray *tiles) {
     }
     int mine = rkMyTurn();
     if (mine != gTurnLastMine) {
-        RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
+        if (mine < 0 || gTurnLastMine == -1)
+            RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
         if (mine < 0 && gTurn.phase == RK_PH_IDLE)
             [self toast:@"AUTO: 누구 차례인지 읽지 못함 — 아무것도 안 함"];
         else if (mine == 0 && gTurn.phase == RK_PH_IDLE)
@@ -3172,6 +3188,7 @@ static int rkMyRackCount(NSArray *tiles) {
     }
 
     __block int ticks = 0, done = 0, idle = 0, refused = 0;   // done = verified moves only
+    gLastExec = nil;
     __block NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();   // to report how long a run takes
     __block NSTimeInterval acc = 0;
     // Board rectangle as last read. The game grows the board during a run
@@ -3215,8 +3232,8 @@ static int rkMyRackCount(NSArray *tiles) {
                 if (moved) { done++; idle = 0; }
                 else {
                     refused++; idle++;
-                    RKLOG(@"[refused] set %d: no moved tile changed place (%d refused this run)",
-                          pset, refused);
+                    RKLOG(@"[refused] set %d: no moved tile changed place (%d refused this run)\n  %@",
+                          pset, refused, gLastExec ?: @"(move not recorded)");
                 }
             }
         }
@@ -3284,6 +3301,11 @@ static int rkMyRackCount(NSArray *tiles) {
             if (plan->abandoned > 0)
                 msg = [msg stringByAppendingFormat:@" — 포기한 세트 %d개", plan->abandoned];
             [RKOverlay toast:msg];
+            if (refused || plan->abandoned > 0 || plan->qcount)
+                RKLOG(@"[run] ended: %d moves, %d refused, %d sets given up, %lu left, %.1f s%s",
+                      done, refused, plan->abandoned > 0 ? plan->abandoned : 0,
+                      (unsigned long)plan->qcount, CFAbsoluteTimeGetCurrent() - t0,
+                      ticks > 300 ? " (tick limit)" : !liveN ? " (board unreadable)" : idle > 30 ? " (idle limit)" : "");
             // The game may still be applying the last move; sync twice more unless
             // a new run has taken over (it syncs on its own) or the view is gone.
             for (int k = 0; k < 2; k++) {
@@ -3311,9 +3333,11 @@ static int rkMyRackCount(NSArray *tiles) {
                 else    [w appendFormat:@"%s%d#%d@(null)((null),(null)) ", (c>=0&&c<4)?CC[c]:"?",
                          planFace[2 * ti + 1], planIds[ti]];
             }
-            RKLOG(@"[exec] core=[i=%d len=%d row=%d x=%d..%d] n=%d move[%@] -> (%d,%d) attach=%d set=%d esc=%d rep=%d moves=%d/%d",
-                  mv.coreI, mv.coreLen, mv.coreRow, mv.coreL, mv.coreR, mv.n, w, mv.tx, mv.ty, mv.attach,
-                  mv.set, mv.esc, mv.rep, mv.moves, mv.budget);
+            // Not logged as it goes out: printed with [refused] if the game turns it down.
+            gLastExec = [NSString stringWithFormat:
+                @"core=[i=%d len=%d row=%d x=%d..%d] n=%d move[%@] -> (%d,%d) attach=%d set=%d esc=%d rep=%d moves=%d/%d",
+                mv.coreI, mv.coreLen, mv.coreRow, mv.coreL, mv.coreR, mv.n, w, mv.tx, mv.ty, mv.attach,
+                mv.set, mv.esc, mv.rep, mv.moves, mv.budget];
         }
         // Where the moved tiles are now, so the next tick can tell whether the
         // game did anything with the move.
@@ -3326,7 +3350,8 @@ static int rkMyRackCount(NSArray *tiles) {
             pend->n = 0;
             rkAutoFeedback(plan, mv.set, 1);
             refused++; idle++;
-            RKLOG(@"[refused] set %d: move not fired (build/invoke failed)", mv.set);
+            RKLOG(@"[refused] set %d: move not fired (build/invoke failed)\n  %@", mv.set,
+                  gLastExec ?: @"(move not recorded)");
         }
         rkSyncVisuals();          // model moved; drag the 3D tiles to match
         [RKOverlay toast:[NSString stringWithFormat:@"배치 중 %d수 (거부 %d) %.1f초 — 세트 %lu개 남음",

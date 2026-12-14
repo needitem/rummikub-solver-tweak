@@ -76,11 +76,15 @@ or **⚙︎ AUTO** to have it played — tap it again to stop.
   way can still be missed (AUTO then draws). Going out uses every rack tile, so
   the tile-maximising solve finds it whenever it exists.
 - AUTO's turn detection, first-meld flag and end-of-turn moves are found by name
-  at runtime (see the turn glue in `Tweak.xm`). With `Documents/rk_capture` present
-  the picks are written to `rk_recon.log` as `[turn]` lines.
+  at runtime (see the turn glue in `Tweak.xm`).
 - AUTO occasionally needs a second tap to finish the last set.
-- The tweak writes no log. Earlier versions kept a trace in the app container to
-  work out the move pipeline; that is understood now and the logging is gone.
+- Diagnostics are off unless `Documents/rk_capture` exists. Then `rk_recon.log`
+  gets only what helps find a fault: the current-player pick (once), one
+  `decide:` line per turn, and lines for unexpected reads (no tiles, my id not
+  found), members not found, refused moves (with the move that was refused),
+  escalations, give-ups, stalls and a run that ends unfinished. Normal play
+  writes nothing else. `rk_boot.log` keeps only the latest launch's startup
+  stages.
 
 > Authorized personal use only, on your own device, against the free single-player
 > / vs-AI game. Not for cheating against human opponents.
