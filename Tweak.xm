@@ -960,6 +960,11 @@ static BOOL rkApplyMove(void *md) {
 // see, so first check it against a tile that is already sitting still. Only if
 // the computed world position matches that tile's actual transform do we move
 // anything — a wrong convention would fling every tile to a bogus spot.
+//
+// Called at the start of every AUTO tick, after every fired move, on ticks that
+// fire nothing, at the end of a run and twice shortly after it: the game can
+// apply a move later than the invoke returns, so one call right after firing
+// would leave that tile (and always the last one of a run) where it was.
 static void rkSyncVisuals(void) {
     if (!gView || !ensureImages()) return;
     if (!OFF.resolved) return;
@@ -1000,6 +1005,8 @@ static void rkSyncVisuals(void) {
     unsigned char memoOK[kSyncMemo];
     memset(memoOK, 0, sizeof(memoOK));
 
+    // The view whose convention last checked out. See the end of pass 0.
+    static void *sCalView = NULL;
     BOOL calibrated = NO;
     int moved = 0;
     for (size_t pass = 0; pass < 2; pass++) { // pass 0 = calibrate, 1 = apply
@@ -1052,13 +1059,18 @@ static void rkSyncVisuals(void) {
             *(int*)((char*)tc + OFF.tc_CurrentLocation) = *(int*)((char*)card + OFF.card_Location);
             if (!exc) moved++;
         }
-        // Calibration is redone on every call on purpose, even after it has
-        // succeeded once for this view: it is also the guard that refuses to move
-        // anything when no board tile sits where the formula says (e.g. the only
-        // board tile is the one just moved), and skipping it would change that.
-        if (pass == 0 && !calibrated) {
-
-            return;
+        // Calibration is remembered per view. The argument convention is a
+        // property of the view, not of the moment: once one board tile of this
+        // view has sat exactly where the formula puts it, the formula is right for
+        // that view. The guard exists to catch a wrong convention, not to veto
+        // individual calls — and it used to veto exactly the calls that matter,
+        // when every board tile had just moved (first tiles onto an empty board,
+        // or the only board tiles are the ones just placed), so nothing matched and
+        // the sync was skipped although the same view calibrated a moment earlier.
+        // A view that has never calibrated is still refused.
+        if (pass == 0) {
+            if (calibrated) sCalView = gView;
+            else if (sCalView != gView) return;
         }
     }
 
@@ -1150,28 +1162,56 @@ enum { RK_ID_CAP = 512, RK_GRID = 128, RK_GOFF = 16, RK_ROWCAP = 128 };
 
 typedef struct {
     const RKLiveTile *t; int n;
-    int bx, by, bw, bh;            // board rectangle, as read when the run started
+    int bx, by, bw, bh;            // board rectangle, re-read every acting tick (the game grows it)
     int leftmost;                  // min gx of board tiles, or bx when there are none
     int byId[RK_ID_CAP];           // card id -> index into t, -1 if absent
     unsigned char occ[RK_GRID][RK_GRID];   // [y][x] relative to (bx-RK_GOFF, by-RK_GOFF)
     unsigned char rowHas[RK_ROWCAP];       // a board tile sits on row by+r
 } RKLiveIndex;
 
+// Every distinct move issued for a set: (moved tiles, target cell) and how often
+// it went out / moved nothing. attach is left out on purpose — the payload always
+// carries -1 (see rkBuildMove), so two moves differing only there are one gesture.
+enum { RK_SIGMEM = 32 };           // >= the largest budget, 2*13+6 (a set has at most 13 tiles)
+typedef struct { int start, len, tx, ty, issued, refused; } RKSigRec;
+
 // Per-set state that persists across ticks (was the NSMutableDictionary `cur`).
+// Lives in zero-filled NSMutableData, so every field starts at 0.
 typedef struct {
     int defer;                     // "defer"
     int reseeded;                  // "reseeded"
     int hasAnchor, anchorId, anchorX;              // "anchorId" / "anchorX"
     int hasSig, sigTx, sigTy, sigAttach, sigStart, sigLen, sigN;   // "sig" / "sigN"
+    int moves;                     // moves issued for this set (budget: rkSetBudget)
+    int lastRefused;               // the tick reported the last issued move moved nothing
+    int stallReloc;                // stall escalation 1 spent: relocated to a clean strip
+    int wholeMoved;                // complete-but-dirty set already carried to a clean strip
+    int nHist, lastHist;           // lastHist = slot+1 of the last issued move, 0 = none
+    RKSigRec hist[RK_SIGMEM];
 } RKSetState;
 
 typedef struct { int off, n; RKSetState st; } RKPlanSet;   // ids[off .. off+n)
+
+// What rkAutoStep did besides choosing a move, for the opt-in log.
+enum { RK_EV_CAP = 16 };
+enum {
+    RK_EV_STALL_RELOCATE = 1,      // escalation 1: largest run carried to a clean strip
+    RK_EV_DIRTY_RELOCATE,          // complete set touching a foreign tile, block carried away
+    RK_EV_GIVEUP_STALL,            // escalation 2: same move refused/repeated again
+    RK_EV_GIVEUP_BUDGET,           // more than rkSetBudget(n) moves
+    RK_EV_GIVEUP_DIRTY,            // complete but still touching a foreign tile
+    RK_EV_GIVEUP_NOSTRIP           // nowhere to put the set
+};
 
 typedef struct {
     const int *ids;                // card ids of every set, back to back
     RKPlanSet *sets;
     int *queue;                    // set indices; queue[0] is the set being worked
     int qcount;
+    int nsets;                     // entries in sets
+    int abandoned;                 // sets popped without ending complete and clean
+    int evN;                       // events of the last rkAutoStep call (may exceed RK_EV_CAP)
+    int evSet[RK_EV_CAP], evKind[RK_EV_CAP];
 } RKPlan;
 
 typedef struct {
@@ -1180,7 +1220,26 @@ typedef struct {
     int tx, ty, attach;
     int coreI, coreLen, coreRow, coreL, coreR, n;   // for the log line
     int rep;                       // how many times in a row this exact move was chosen
+    int esc;                       // 0 normal, 1 stall relocation, 2 dirty whole-block relocation
+    int moves, budget;             // moves issued for the set including this one, and its cap
 } RKMove;
+
+// The move fired last tick, as it stood before firing, so the next tick can tell
+// whether the game did anything with it. n == 0: nothing waiting.
+enum { RK_PEND_CAP = 16 };
+typedef struct { int set, n; RKLiveTile was[RK_PEND_CAP]; } RKPending;
+
+static const char *rkEventName(int kind) {
+    switch (kind) {
+        case RK_EV_STALL_RELOCATE: return "escalate: relocate run to clean strip";
+        case RK_EV_DIRTY_RELOCATE: return "escalate: move complete block off its neighbour";
+        case RK_EV_GIVEUP_STALL:   return "give up: stalled after relocation";
+        case RK_EV_GIVEUP_BUDGET:  return "give up: move budget spent";
+        case RK_EV_GIVEUP_DIRTY:   return "give up: complete but touching a foreign tile";
+        case RK_EV_GIVEUP_NOSTRIP: return "give up: no free strip";
+    }
+    return "?";
+}
 
 // One pass over the live tiles fills every lookup the tick needs.
 static void rkIndexLive(RKLiveIndex *L, const RKLiveTile *t, int n,
@@ -1261,16 +1320,28 @@ static int rkRunEndingAt(const RKLiveIndex *L, const int *ids, int n, int i) {
     return i - st + 1;
 }
 
-// A clean strip for a new set: an untouched row first (next to the existing
-// content), else `need`+1 free cells with a blank on the left, else 2.
-static int rkFreeStrip(const RKLiveIndex *L, int need, int *ox, int *oy) {
+// A strip for a new set: an untouched row first (next to the existing content),
+// else `need`+1 free cells with a blank on the left, else 2. Rows go at most one
+// past the board — the game grows the board to meet a tile dropped there and
+// refuses anything further.
+// clean = 1 asks for clean strips only: the untouched row, or `need` cells free
+// with a blank or the board edge on both sides (the strip must fit inside the
+// board, so the cell after it is a real blank or the edge). The cramped last pass
+// is skipped — it can start a set right against the next block. Relocations use
+// clean strips; seeding keeps the last resort.
+static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int *ox, int *oy) {
     int bx = L->bx, by = L->by, bw = L->bw, bh = L->bh;
     for (int r = 0; r <= bh; r++)
-        if (!rkRowHas(L, r)) { *ox = L->leftmost; *oy = by + r; return 1; }
-    for (int pass = 0; pass < 2; pass++) {
+        if (!rkRowHas(L, r)) {
+            *ox = L->leftmost; *oy = by + r;
+            if (clean && (*ox < bx || *ox + need > bx + bw)) *ox = bx;
+            return 1;
+        }
+    for (int pass = 0; pass < (clean ? 1 : 2); pass++) {
         int want = pass == 0 ? need : 1;
         for (int r = 0; r <= bh; r++)
             for (int c = 0; c < bw; c++) {
+                if (clean && c + need > bw) continue;
                 if (rkOccupied(L, bx + c - 1, by + r)) continue;
                 int room = 1;
                 for (int q = 0; q <= want && room; q++)
@@ -1294,12 +1365,118 @@ static void rkQueueRotate(RKPlan *P) {             // front to back
     P->queue[P->qcount - 1] = f;
 }
 
+static void rkEvent(RKPlan *P, int set, int kind) {
+    if (P->evN < RK_EV_CAP) { P->evSet[P->evN] = set; P->evKind[P->evN] = kind; }
+    P->evN++;              // keeps counting past the cap; only the itemised list is cut
+}
+
+// Stop working on the front set: it is popped and counted as abandoned (the toast
+// reports it), and the tick counts it as idle like any set it could not act on.
+static void rkGiveUp(RKPlan *P, int si, int kind, int *idle) {
+    P->abandoned++;
+    rkEvent(P, si, kind);
+    rkQueuePop(P); (*idle)++;
+}
+
+// A set gets 2n+6 moves: one per tile to bring it together, one per tile again
+// for the game shoving things about, and a few relocations. Past that it is not
+// converging and the rest of the plan should get the time.
+static int rkSetBudget(int n) { return 2 * n + 6; }
+
+static int rkHistFind(const RKSetState *st, int start, int len, int tx, int ty) {
+    for (int k = 0; k < st->nHist && k < RK_SIGMEM; k++) {
+        const RKSigRec *h = &st->hist[k];
+        if (h->start == start && h->len == len && h->tx == tx && h->ty == ty) return k;
+    }
+    return -1;
+}
+
+// A move that has moved nothing at least once and has already gone out twice is
+// never issued again — this is what caps any refused move at two attempts.
+static int rkHistBlocked(const RKSetState *st, int start, int len, int tx, int ty) {
+    int k = rkHistFind(st, start, len, tx, ty);
+    return k >= 0 && st->hist[k].refused >= 1 && st->hist[k].issued >= 2;
+}
+
+// The tick's verdict on the move it fired for `set`: refused = none of the moved
+// tiles changed location or cell (the game refused it or applied it as a no-op).
+static void rkAutoFeedback(RKPlan *P, int set, int refused) {
+    if (!P || set < 0 || set >= P->nsets) return;
+    RKSetState *st = &P->sets[set].st;
+    st->lastRefused = refused ? 1 : 0;
+    if (refused && st->lastHist > 0 && st->lastHist <= st->nHist && st->lastHist <= RK_SIGMEM)
+        st->hist[st->lastHist - 1].refused++;
+}
+
+// Record where the tiles of *mv are right before it is fired.
+static void rkPendRecord(RKPending *pd, const RKLiveIndex *L, const RKPlan *P, const RKMove *mv) {
+    pd->set = mv->set; pd->n = 0;
+    if (mv->set < 0 || mv->set >= P->nsets) return;
+    const int *ids = P->ids + P->sets[mv->set].off + mv->start;
+    for (int k = 0; k < mv->len && pd->n < RK_PEND_CAP; k++) {
+        const RKLiveTile *p = rkLiveById(L, ids[k]);
+        RKLiveTile w = { ids[k], -1, INT_MIN, INT_MIN };   // not readable before: "absent"
+        pd->was[pd->n++] = p ? *p : w;
+    }
+}
+
+// 1 = at least one recorded tile now has a different loc/gx/gy (or appeared /
+// vanished), 0 = none moved, -1 = nothing pending.
+static int rkPendVerify(const RKPending *pd, const RKLiveIndex *L) {
+    if (pd->n <= 0) return -1;
+    for (int k = 0; k < pd->n && k < RK_PEND_CAP; k++) {
+        const RKLiveTile *w = &pd->was[k];
+        const RKLiveTile *p = rkLiveById(L, w->id);
+        if (!p) { if (w->loc != -1) return 1; continue; }
+        if (w->loc == -1 || p->loc != w->loc || p->gx != w->gx || p->gy != w->gy) return 1;
+    }
+    return 0;
+}
+
+// The set's largest run already side by side (board or rack), aimed at a free
+// strip, leaving a cell in front of it for what goes before. This is the seed
+// move; clean selects rkFreeStrip's clean-only mode.
+static int rkSeedMove(const RKLiveIndex *L, const int *ids, int n, int clean,
+                      int *start, int *len, int *tx, int *ty) {
+    int bestI = 0, bestL = 0;
+    for (int i = 0; i < n; i++) {
+        int Ln = rkRunFrom(L, ids, n, i);
+        if (Ln > bestL) { bestL = Ln; bestI = i; }
+    }
+    if (bestL < 1) { bestL = 1; bestI = 0; }
+    int fx, fy;
+    if (!rkFreeStrip(L, n, clean, &fx, &fy)) return 0;
+    *start = bestI; *len = bestL;
+    *tx = fx + (bestI > 0 ? 1 : 0); *ty = fy;   // leave a cell for what goes before
+    return 1;
+}
+
+// Same (tx, ty, attach, moved ids) as this set's last move?
+static int rkSameAsLast(const RKSetState *st, const int *ids,
+                        int start, int len, int tx, int ty, int attach) {
+    int same = st->hasSig && st->sigTx == tx && st->sigTy == ty &&
+               st->sigAttach == attach && st->sigLen == len;
+    for (int k = 0; same && k < len; k++)
+        if (ids[st->sigStart + k] != ids[start + k]) same = 0;
+    return same;
+}
+
 // Work the queue for one acting tick: settle as many sets as need no move, and
 // stop at the first move (returns 1, *mv filled, the set stays at the front) or
 // when the queue empties / 32 spins pass (returns 0). Updates *idle and the
-// per-set state exactly like the NSMutableDictionary version did.
+// per-set state; P->evN/evSet/evKind list what else happened, for the log.
+//
+// Termination. Every pass of the loop pops a set, rotates it (only while its
+// defer <= qcount, so finitely often), or returns a move. A set never gets more
+// than rkSetBudget(n) moves, so a run issues at most the sum of the budgets.
+// A move that is chosen again right after the tick reported it refused, or for
+// the third time in a row, or that was refused before and has gone out twice
+// (rkHistBlocked), is not issued: the first time that happens the set's largest
+// run is carried to a clean strip instead, the second time the set is given up.
+// So no refused move goes out more than twice for a set.
 static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKMove *mv) {
     int spins = 0;
+    P->evN = 0;
     while (P->qcount > 0 && spins++ < 32) {
         int si = P->queue[0];
         RKPlanSet *ps = &P->sets[si];
@@ -1324,17 +1501,25 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
         }
         int coreR = coreL + coreLen - 1;
 
+        int start = 0, len = 0, tx = INT_MIN, ty = 0, attach = -1, esc = 0;
         if (coreLen == n) {                       // whole set together — just check its ends
             int clean = !rkOccupied(L, coreL - 1, coreRow) && !rkOccupied(L, coreR + 1, coreRow);
             if (clean) { rkQueuePop(P); *idle = 0; continue; }
             int d = st->defer;
             if (d <= P->qcount) { st->defer = d + 1; rkQueueRotate(P); continue; }
-        }
-
-        int start = 0, len = 0, tx = INT_MIN, ty = 0, attach = -1;
-        if (robot && coreLen == 0) {
+            // Defers used up and still glued to a foreign tile: the board reads it
+            // as one bigger block, usually invalid. Its tiles are side by side, so
+            // carrying the whole block is a gesture a player can make — once, to a
+            // clean strip. No clean strip, or dirty again afterwards: give up.
             int fx, fy;
-            if (!rkFreeStrip(L, n, &fx, &fy)) { rkQueuePop(P); (*idle)++; continue; }
+            if (st->wholeMoved || !rkFreeStrip(L, n, 1, &fx, &fy)) {
+                rkGiveUp(P, si, RK_EV_GIVEUP_DIRTY, idle); continue;
+            }
+            st->wholeMoved = 1;
+            start = 0; len = n; tx = fx; ty = fy; attach = -1; esc = 2;
+        } else if (robot && coreLen == 0) {
+            int fx, fy;
+            if (!rkFreeStrip(L, n, 0, &fx, &fy)) { rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue; }
             start = 0; len = n; tx = fx; ty = fy; attach = -1;
         } else {
             // Anchor watch: compared against this set's anchor from its last pass.
@@ -1353,13 +1538,10 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
                     tx = coreR + 1; ty = coreRow; attach = ids[m - 1];
                 } else {                                  // grow to the left
                     if (coreI <= 0) {
-                        // Only reachable for a complete set whose end is touched
-                        // after its defers ran out: there is nothing left of it to
-                        // move. The NSArray version asked for the range (-1, 1)
-                        // here and threw NSRangeException (an uncaught exception
-                        // in a timer block — a crash). Give up on the set instead,
-                        // counted like any set we could not act on.
-                        rkQueuePop(P); (*idle)++; continue;
+                        // coreI <= 0 with m >= n means coreLen == n, which the
+                        // complete-set branch above always settles; kept so the
+                        // ids[coreI - 1] below can never index before the set.
+                        rkGiveUp(P, si, RK_EV_GIVEUP_DIRTY, idle); continue;
                     }
                     int Ln = rkRunEndingAt(L, ids, n, coreI - 1); if (Ln < 1) Ln = 1;
                     start = coreI - Ln; len = Ln;
@@ -1367,26 +1549,52 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
                 }
             } else {
                 // Seed the set: the largest run it already has, moved somewhere stable.
-                int bestI = 0, bestL = 0;
-                for (int i = 0; i < n; i++) {
-                    int Ln = rkRunFrom(L, ids, n, i);
-                    if (Ln > bestL) { bestL = Ln; bestI = i; }
+                if (!rkSeedMove(L, ids, n, 0, &start, &len, &tx, &ty)) {
+                    rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue;
                 }
-                if (bestL < 1) { bestL = 1; bestI = 0; }
-                int fx, fy;
-                if (!rkFreeStrip(L, n, &fx, &fy)) { rkQueuePop(P); (*idle)++; continue; }
-                start = bestI; len = bestL;
-                tx = fx + (bestI > 0 ? 1 : 0); ty = fy;   // leave a cell for what goes before
+                attach = -1;
                 if (coreLen >= 1) st->reseeded = 1;      // one relocation per set
             }
         }
 
-        // Stall watch: same (tx, ty, attach, moved ids) as this set's last move?
-        int same = st->hasSig && st->sigTx == tx && st->sigTy == ty &&
-                   st->sigAttach == attach && st->sigLen == len;
-        for (int k = 0; same && k < len; k++)
-            if (ids[st->sigStart + k] != ids[start + k]) same = 0;
+        // Budget: past 2n+6 moves the set is not converging.
+        if (st->moves >= rkSetBudget(n)) { rkGiveUp(P, si, RK_EV_GIVEUP_BUDGET, idle); continue; }
+
+        // Stall watch. Re-issuing a move the game just refused, or one chosen a
+        // third time in a row although it did move tiles, changes nothing;
+        // escalate instead.
+        int same = rkSameAsLast(st, ids, start, len, tx, ty, attach);
         int rep = same ? st->sigN + 1 : 0;
+        if ((same && (st->lastRefused || rep >= 2)) || rkHistBlocked(st, start, len, tx, ty)) {
+            int s2 = 0, l2 = 0, x2 = 0, y2 = 0, ok = 0;
+            if (!st->stallReloc) {
+                // Escalation 1, once per set (independent of `reseeded`): solid
+                // ground for the largest run, in a clean strip. When that is the
+                // very move that stalled (a seed already aimed there), this is its
+                // one retry; rkHistBlocked stops a third attempt of a refused move.
+                st->stallReloc = 1;
+                if (rkSeedMove(L, ids, n, 1, &s2, &l2, &x2, &y2) &&
+                    !rkHistBlocked(st, s2, l2, x2, y2)) ok = 1;
+            }
+            if (!ok) { rkGiveUp(P, si, RK_EV_GIVEUP_STALL, idle); continue; }   // escalation 2
+            start = s2; len = l2; tx = x2; ty = y2; attach = -1; esc = 1;
+            same = rkSameAsLast(st, ids, start, len, tx, ty, attach);
+            rep = same ? st->sigN + 1 : 0;
+        }
+
+        int slot = rkHistFind(st, start, len, tx, ty);
+        if (slot < 0) {
+            if (st->nHist >= RK_SIGMEM) { rkGiveUp(P, si, RK_EV_GIVEUP_BUDGET, idle); continue; }
+            slot = st->nHist++;
+            RKSigRec h = { start, len, tx, ty, 0, 0 };
+            st->hist[slot] = h;
+        }
+        st->hist[slot].issued++;
+        st->lastHist = slot + 1;
+        st->moves++;
+        st->lastRefused = 0;                      // until the tick reports on this move
+        if (esc) rkEvent(P, si, esc == 1 ? RK_EV_STALL_RELOCATE : RK_EV_DIRTY_RELOCATE);
+
         st->hasSig = 1; st->sigTx = tx; st->sigTy = ty; st->sigAttach = attach;
         st->sigStart = start; st->sigLen = len; st->sigN = rep;
 
@@ -1394,6 +1602,7 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
         mv->tx = tx; mv->ty = ty; mv->attach = attach;
         mv->coreI = coreI; mv->coreLen = coreLen; mv->coreRow = coreRow;
         mv->coreL = coreL; mv->coreR = coreR; mv->n = n; mv->rep = rep;
+        mv->esc = esc; mv->moves = st->moves; mv->budget = rkSetBudget(n);
         return 1;
     }
     return 0;
@@ -2066,7 +2275,9 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
     NSMutableData *idMem    = [NSMutableData dataWithLength:MAX(nTiles, (NSUInteger)1) * sizeof(int)];
     NSMutableData *cardMem  = [NSMutableData dataWithLength:MAX(nTiles, (NSUInteger)1) * sizeof(void *)];
     NSMutableData *faceMem  = [NSMutableData dataWithLength:MAX(nTiles, (NSUInteger)1) * 2 * sizeof(int)];
-    NSArray *planKeep = @[ planMem, setMem, queueMem, idMem, cardMem, faceMem ];
+    NSMutableData *pendMem  = [NSMutableData dataWithLength:sizeof(RKPending)];
+    NSArray *planKeep = @[ planMem, setMem, queueMem, idMem, cardMem, faceMem, pendMem ];
+    RKPending *pend = (RKPending *)pendMem.mutableBytes;      // n == 0: no move waiting
     RKPlan *plan = (RKPlan *)planMem.mutableBytes;
     RKPlanSet *planSets = (RKPlanSet *)setMem.mutableBytes;   // zero-filled
     int *planQueue = (int *)queueMem.mutableBytes;
@@ -2092,16 +2303,24 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
         }
         plan->ids = planIds; plan->sets = planSets; plan->queue = planQueue;
         plan->qcount = (int)nSets;
+        plan->nsets = (int)nSets;
     }
 
-    __block int ticks = 0, done = 0, idle = 0;
+    __block int ticks = 0, done = 0, idle = 0, refused = 0;   // done = verified moves only
     __block NSTimeInterval t0 = CFAbsoluteTimeGetCurrent();   // to report how long a run takes
     __block NSTimeInterval acc = 0;
+    // Board rectangle as last read. The game grows the board during a run
+    // (EnlargeBoardByOneRow / UpdateBoardSize), so every acting tick re-reads it
+    // and keeps these values only when the read fails.
+    __block int rbx = bx, rby = by, rbw = bw, rbh = bh;
     gAutoTimer = [NSTimer scheduledTimerWithTimeInterval:kAutoPoll repeats:YES block:^(NSTimer *tm) {
         acc += kAutoPoll;
         if (acc + 1e-6 < gAutoTick) return;
         acc = 0;
         (void)planKeep;                      // keeps the plan arrays alive with the timer
+        // Catch the 3D tiles up with whatever the game applied since the last
+        // call — a move can land after the invoke that fired it returned.
+        rkSyncVisuals();
         // Positions are re-read from the live game objects on every acting tick
         // (the game compacts rows as moves land), but only the four fields the
         // decision uses — see rkReadLiveTiles. gView is the view rkGatherTiles
@@ -2109,29 +2328,109 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
         // rkSyncVisuals dereference the same pointer.
         RKLiveTile *live = NULL;
         int liveN = rkReadLiveTiles(gView, &live);
-        if (++ticks > 300 || !plan->qcount || !liveN || idle > 30) {
-            [tm invalidate]; gAutoTimer = nil;
-            [RKOverlay styleAuto:NO];
-
-            // Report elapsed time: a turn is on a 30 s clock, so whether a run
-            // fits is a measurement, not a guess.
-            [RKOverlay toast:[NSString stringWithFormat:@"자동배치 종료 — %d수 %.1f초 (남은 세트 %lu)",
-                              done, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount]];
-            return;
-        }
         RKLiveIndex *L = &gAutoIndex;
-        rkIndexLive(L, live, liveN, bx, by, bw, bh);
+        if (liveN) {
+            int nbx = 0, nbw = 0, nby = 0, nbh = 0;
+            if (rkBoardBounds(nil, &nbx, &nbw, &nby, &nbh)) { rbx = nbx; rbw = nbw; rby = nby; rbh = nbh; }
+            rkIndexLive(L, live, liveN, rbx, rby, rbw, rbh);
+            // Verify the move fired last tick. FireMoveMadeEvent returning without
+            // an exception says nothing about whether the game took it: if none of
+            // its tiles changed location or cell, it was refused (or a no-op). Only
+            // verified moves count, and a refused one does not reset idle — it
+            // goes back to rkAutoStep, which escalates instead of re-issuing it.
+            int moved = rkPendVerify(pend, L);
+            if (moved >= 0) {
+                int pset = pend->set;
+                pend->n = 0;
+                rkAutoFeedback(plan, pset, !moved);
+                if (moved) { done++; idle = 0; }
+                else {
+                    refused++; idle++;
+                    RKLOG(@"[refused] set %d: no moved tile changed place (%d refused this run)",
+                          pset, refused);
+                }
+            }
+        }
 
         // Handle as many bookkeeping steps as needed in this tick and stop only
         // once a move actually goes out (rkAutoStep). Finishing a set used to
         // `return`, so the whole pacing interval elapsed with nothing happening —
         // that was the pause between sets.
+        BOOL over = (++ticks > 300 || !liveN || idle > 30);
         RKMove mv;
-        if (!rkAutoStep(L, plan, gRobotMode ? 1 : 0, &idle, &mv)) return;
-        if (mv.set < 0 || mv.set >= (int)nSets) return;   // cannot happen; guards the indexing
+        int stepped = 0;
+        if (!over && plan->qcount) {
+            stepped = rkAutoStep(L, plan, gRobotMode ? 1 : 0, &idle, &mv);
+            if (rkLogOn()) {
+                int ne = MIN(plan->evN, (int)RK_EV_CAP);
+                for (int e = 0; e < ne; e++) {
+                    int es = plan->evSet[e];
+                    const RKSetState *est = (es >= 0 && es < (int)nSets) ? &planSets[es].st : NULL;
+                    RKLOG(@"[%s] set %d: %s (moves %d/%d)",
+                          plan->evKind[e] <= RK_EV_DIRTY_RELOCATE ? "escalate" : "giveup", es,
+                          rkEventName(plan->evKind[e]), est ? est->moves : -1,
+                          est ? rkSetBudget(planSets[es].n) : -1);
+                }
+                if (plan->evN > ne) RKLOG(@"[giveup] ... %d more events not itemised", plan->evN - ne);
+            }
+        }
+        static const char *CC[4] = { "K", "Bl", "R", "Y" };
+        // Stall watch: when a set stalls (escalated or given up for repeating a
+        // refused/unchanged move), dump the plan so we can see whether two sets
+        // are fighting over a duplicate value (the solver names tiles by
+        // colour+number; rkPickNear picks a copy greedily).
+        if (rkLogOn() && liveN) {
+            int stallSet = -1;
+            for (int e = 0; e < MIN(plan->evN, (int)RK_EV_CAP); e++)
+                if (plan->evKind[e] == RK_EV_STALL_RELOCATE || plan->evKind[e] == RK_EV_GIVEUP_STALL)
+                    stallSet = plan->evSet[e];
+            if (stallSet >= 0) {
+                RKLOG(@"[STALL] set %d stalled; remaining %lu sets:", stallSet, (unsigned long)plan->qcount);
+                for (int q = 0; q < plan->qcount; q++) {
+                    const RKPlanSet *ps = &planSets[plan->queue[q]];
+                    NSMutableString *ln = [NSMutableString string];
+                    for (int k = 0; k < ps->n; k++) {
+                        int ti = ps->off + k, c = planFace[2 * ti];
+                        const RKLiveTile *pp = rkLiveById(L, planIds[ti]);
+                        if (pp) [ln appendFormat:@"%s%d#%d@%d(%d,%d) ", (c>=0&&c<4)?CC[c]:"?",
+                                 planFace[2 * ti + 1], planIds[ti], pp->loc, pp->gx, pp->gy];
+                        else    [ln appendFormat:@"%s%d#%d@(null)(-,-) ", (c>=0&&c<4)?CC[c]:"?",
+                                 planFace[2 * ti + 1], planIds[ti]];
+                    }
+                    RKLOG(@"[STALL]   set[%@]", ln);
+                }
+            }
+        }
+        plan->evN = 0;                       // logged; a tick that skips rkAutoStep must not re-log them
+
+        if (over || !plan->qcount) {
+            [tm invalidate]; gAutoTimer = nil;
+            [RKOverlay styleAuto:NO];
+            rkSyncVisuals();
+            // Report elapsed time: a turn is on a 30 s clock, so whether a run
+            // fits is a measurement, not a guess. The last move was verified
+            // above, so the counts are final.
+            NSString *msg = [NSString stringWithFormat:@"자동배치 종료 — %d수 (거부 %d) %.1f초 (남은 세트 %lu)",
+                             done, refused, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount];
+            if (plan->abandoned > 0)
+                msg = [msg stringByAppendingFormat:@" — 포기한 세트 %d개", plan->abandoned];
+            [RKOverlay toast:msg];
+            // The game may still be applying the last move; sync twice more unless
+            // a new run has taken over (it syncs on its own) or the view is gone.
+            for (int k = 0; k < 2; k++) {
+                double delay = k == 0 ? 0.3 : 1.0;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (gAutoTimer != nil || !gView) return;
+                    rkSyncVisuals();
+                });
+            }
+            return;
+        }
+        if (!stepped) { rkSyncVisuals(); return; }
+        if (mv.set < 0 || mv.set >= (int)nSets) { rkSyncVisuals(); return; }   // cannot happen; guards the indexing
         int base = planSets[mv.set].off + mv.start;
 
-        static const char *CC[4] = { "K", "Bl", "R", "Y" };
         if (rkLogOn()) {
             NSMutableString *w = [NSMutableString string];
             for (int k = 0; k < mv.len; k++) {
@@ -2142,35 +2441,26 @@ static NSArray<NSArray *> *rkResolveSetTiles(const RKResult *res, NSArray *tiles
                 else    [w appendFormat:@"%s%d#%d@(null)((null),(null)) ", (c>=0&&c<4)?CC[c]:"?",
                          planFace[2 * ti + 1], planIds[ti]];
             }
-            RKLOG(@"[exec] core=[i=%d len=%d row=%d x=%d..%d] n=%d move[%@] -> (%d,%d) attach=%d",
-                  mv.coreI, mv.coreLen, mv.coreRow, mv.coreL, mv.coreR, mv.n, w, mv.tx, mv.ty, mv.attach);
+            RKLOG(@"[exec] core=[i=%d len=%d row=%d x=%d..%d] n=%d move[%@] -> (%d,%d) attach=%d set=%d esc=%d rep=%d moves=%d/%d",
+                  mv.coreI, mv.coreLen, mv.coreRow, mv.coreL, mv.coreR, mv.n, w, mv.tx, mv.ty, mv.attach,
+                  mv.set, mv.esc, mv.rep, mv.moves, mv.budget);
         }
-        // Stall watch: if the exact same move keeps being issued (mv.rep counts
-        // the repeats, kept by rkAutoStep whether or not logging is on), dump the
-        // plan so we can see whether two sets are fighting over a duplicate value
-        // (the solver names tiles by colour+number; rkPickNear picks a copy greedily).
-        if (mv.rep == 6 && rkLogOn()) {
-            RKLOG(@"[STALL] move repeated; remaining %lu sets:", (unsigned long)plan->qcount);
-            for (int q = 0; q < plan->qcount; q++) {
-                const RKPlanSet *ps = &planSets[plan->queue[q]];
-                NSMutableString *ln = [NSMutableString string];
-                for (int k = 0; k < ps->n; k++) {
-                    int ti = ps->off + k, c = planFace[2 * ti];
-                    const RKLiveTile *pp = rkLiveById(L, planIds[ti]);
-                    if (pp) [ln appendFormat:@"%s%d#%d@%d(%d,%d) ", (c>=0&&c<4)?CC[c]:"?",
-                             planFace[2 * ti + 1], planIds[ti], pp->loc, pp->gx, pp->gy];
-                    else    [ln appendFormat:@"%s%d#%d@(null)(-,-) ", (c>=0&&c<4)?CC[c]:"?",
-                             planFace[2 * ti + 1], planIds[ti]];
-                }
-                RKLOG(@"[STALL]   set[%@]", ln);
-            }
-        }
+        // Where the moved tiles are now, so the next tick can tell whether the
+        // game did anything with the move.
+        rkPendRecord(pend, L, plan, &mv);
         void *md = rkBuildMove(planIds + base, planCards + base, mv.len, mv.tx, mv.ty, mv.attach);
         BOOL fired = md ? rkApplyMove(md) : NO;
-        if (fired) { done++; idle = 0; } else idle++;
+        if (!fired) {
+            // Never reached the game (build failed or the invoke threw): nothing to
+            // verify, report it straight back as refused.
+            pend->n = 0;
+            rkAutoFeedback(plan, mv.set, 1);
+            refused++; idle++;
+            RKLOG(@"[refused] set %d: move not fired (build/invoke failed)", mv.set);
+        }
         rkSyncVisuals();          // model moved; drag the 3D tiles to match
-        [RKOverlay toast:[NSString stringWithFormat:@"배치 중 %d수 %.1f초 — 세트 %lu개 남음",
-                          done, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount]];
+        [RKOverlay toast:[NSString stringWithFormat:@"배치 중 %d수 (거부 %d) %.1f초 — 세트 %lu개 남음",
+                          done, refused, CFAbsoluteTimeGetCurrent() - t0, (unsigned long)plan->qcount]];
     }];
 }
 + (void)ensure {
