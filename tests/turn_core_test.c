@@ -53,6 +53,17 @@ int main(void) {
     CHECK(rkTurnChoice(-1, 14, 1, 40, 30) == RK_TURN_DRAW);   // infeasible
     CHECK(rkTurnChoice(0, 0, 0, 0, 30) == RK_TURN_DRAW);      // rack unreadable / empty
     CHECK(rkTurnChoice(6, 5, 0, 30, 30) == RK_TURN_DRAW);     // miscount: never play
+    // the game's last round: after the first meld, play whatever can be placed
+    CHECK(rkTurnChoiceFinal(3, 5, 0, 30, 30, 1) == RK_TURN_PLAY);
+    CHECK(rkTurnChoiceFinal(9, 14, 0, 226, 30, 1) == RK_TURN_PLAY);
+    CHECK(rkTurnChoiceFinal(3, 5, 0, 30, 30, 0) == RK_TURN_DRAW);    // not the last round
+    CHECK(rkTurnChoiceFinal(0, 5, 0, 0, 30, 1) == RK_TURN_DRAW);     // nothing to place
+    CHECK(rkTurnChoiceFinal(-1, 5, 0, 0, 30, 1) == RK_TURN_DRAW);    // infeasible
+    CHECK(rkTurnChoiceFinal(6, 5, 0, 30, 30, 1) == RK_TURN_DRAW);    // miscount: never play
+    CHECK(rkTurnChoiceFinal(0, 0, 0, 0, 30, 1) == RK_TURN_DRAW);     // rack unreadable
+    // the first-meld rule still holds in the last round
+    CHECK(rkTurnChoiceFinal(3, 14, 1, 29, 30, 1) == RK_TURN_DRAW);
+    CHECK(rkTurnChoiceFinal(5, 14, 1, 31, 30, 1) == RK_TURN_PLAY);
 
     // through the real solver, rack only (empty board)
     {
