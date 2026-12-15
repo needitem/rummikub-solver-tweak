@@ -3257,6 +3257,20 @@ static int rkFinalRound(const char **why) {
     return 0;
 }
 
+// Host guard for the deck rig and the AI draw rig, checked on its own right before
+// either touches the master copy, whatever the bot-match check says: this device
+// must be the Photon master client AND hold the live RmkbMasterClient with the
+// game's master data. On any other device the data is only a copy that the host
+// overwrites, so nothing would stick; and these rigs never run anywhere else.
+static BOOL rkIsHost(void **mgdOut) {
+    *mgdOut = NULL;
+    if (rkPhotonFlag("get_IsMasterClient") != 1) return NO;
+    void *mgd = NULL;
+    if (!rkMasterClient(&mgd) || !mgd) return NO;
+    *mgdOut = mgd;
+    return YES;
+}
+
 static double gRigSyncUntil = 0;     // AUTO waits for the view until then
 static int gRigIDs[RK_RIG_MAX], gRigNIDs = 0; // my rack's card IDs after the rig
 static BOOL gRigTurnDone = NO;      // this turn of mine is rigged (or needed nothing)
@@ -3300,6 +3314,7 @@ static int rkRigMaster(void) {
     int gate = rkBotGate(YES);
     if (gate != RK_GATE_OK) { gRigNote = rkGateMsg(gate); return -1; }
     void *mgd = NULL;
+    if (!rkIsHost(&mgd)) { gRigNote = @"이 기기가 호스트가 아님 — 덱조작 안 함"; return -1; }
     void *mc = rkMasterClient(&mgd);
     if (!mc || !mgd) { gRigNote = @"게임 기준 데이터를 못 찾음"; return -1; }
 
@@ -3508,7 +3523,7 @@ static void rkDrawRigTick(void) {
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) return;
     if (rkBotGate(YES) != RK_GATE_OK) { gDrawWatchID = nil; return; }
     void *mgd = NULL;
-    if (!rkMasterClient(&mgd) || !mgd) return;
+    if (!rkIsHost(&mgd)) { gDrawWatchID = nil; return; }     // host only, see rkIsHost
     static size_t oStack = 0, oByPlayer = 0; static BOOL sRes = NO;
     if (!sRes) {
         sRes = YES;
