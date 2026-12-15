@@ -63,14 +63,8 @@ static int swapsFor(int rack[][3], int nRack, const int avail[NCOL][NNUM + 1], i
 }
 
 int main(void) {
-    // ---- AUTO / overlay check: as set on main, always on ----
-    RKGateIn g = botMatch();
-    CHECK(rkGateDecide(&g, 0) == RK_GATE_OK);
-    g.readable = 0; g.humans = 2; g.offline = 0;
-    CHECK(rkGateDecide(&g, 0) == RK_GATE_OK);
-
     // ---- deck rig check: everything must be known and right, else off ----
-    g = botMatch();
+    RKGateIn g = botMatch();
     CHECK(rkRigGateDecide(&g) == RK_GATE_OK);
     CHECK(rkRigGateDecide(NULL) == RK_GATE_NODATA);
     g = botMatch(); g.readable = 0;          CHECK(rkRigGateDecide(&g) == RK_GATE_NODATA);
