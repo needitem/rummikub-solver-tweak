@@ -478,7 +478,10 @@ typedef struct {
 
 // Board tiles are must-use, my rack tiles are extra. Out-of-range faces are not
 // counted. Returns rk_solve_ex's value (rack tiles placed, -1 if infeasible).
-static int rkSolveTiles(const RKPickTile *t, int nt, RKResult *out) {
+// allJokers: my rack jokers must go down too, as board jokers do. rk_solve_ex
+// maximises numbered tiles, so with jokers optional it leaves a rack joker that
+// adds no numbered tile on the rack; a go-out check needs them all placed.
+static int rkSolveTilesEx(const RKPickTile *t, int nt, int allJokers, RKResult *out) {
     int board[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
     memset(board, 0, sizeof(board)); memset(rack, 0, sizeof(rack));
     int jb = 0, jr = 0;
@@ -491,7 +494,11 @@ static int rkSolveTiles(const RKPickTile *t, int nt, RKResult *out) {
             if (t[i].j) jr++; else if (ok) rack[color][num]++;
         }
     }
-    return rk_solve_ex(board, rack, jb, jr, out);
+    return allJokers ? rk_solve_ex(board, rack, jb + jr, 0, out) : rk_solve_ex(board, rack, jb, jr, out);
+}
+
+static int rkSolveTiles(const RKPickTile *t, int nt, RKResult *out) {
+    return rkSolveTilesEx(t, nt, 0, out);
 }
 
 // Could these picks come from a real game? Every numbered tile has a face on the
@@ -701,8 +708,9 @@ static NSString * const kRKBadReadMsg = @"타일 값을 못 읽음 — 오프셋
 // RK_SOLVE_INFEASIBLE leaves res empty (placed -1, no sets, nothing to place).
 // RK_SOLVE_BADREAD: the tiles fail rkTilesPlausible (values read at offsets that do
 // not match this build); nothing is solved and res is left empty.
-static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, RKResult *res,
-                                     RKPickTile **outRec, int *outN) {
+// allJokers: every rack joker must be placed (rkSolveTilesEx), for a go-out check.
+static RKSolveStatus rkSolveGatheredEx(NSArray<NSDictionary*> *tiles, BOOL grid, BOOL allJokers,
+                                       RKResult *res, RKPickTile **outRec, int *outN) {
     static void *sBuf = NULL; static int sCap = 0;
     *outRec = NULL; *outN = 0;
     if (!tiles.count) return RK_SOLVE_NOTILES;
@@ -727,7 +735,12 @@ static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, R
     }
     *outRec = rec; *outN = n;
     if (!rkTilesPlausible(rec, n, otherJokers)) { rkResEmpty(res); return RK_SOLVE_BADREAD; }
-    return rkSolveTiles(rec, n, res) < 0 ? RK_SOLVE_INFEASIBLE : RK_SOLVE_OK;
+    return rkSolveTilesEx(rec, n, allJokers ? 1 : 0, res) < 0 ? RK_SOLVE_INFEASIBLE : RK_SOLVE_OK;
+}
+
+static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, RKResult *res,
+                                     RKPickTile **outRec, int *outN) {
+    return rkSolveGatheredEx(tiles, grid, NO, res, outRec, outN);
 }
 
 // ================= Tile gather (screen coords via Unity camera) =================
@@ -1765,6 +1778,18 @@ static int rkRackTilesPlaced(const RKResult *r, int boardJokers) {
     if (r->placed < 0) return -1;
     int rj = rkJokersInSets(r) - boardJokers;
     return r->placed + (rj > 0 ? rj : 0);
+}
+
+// Going out means every rack tile goes down, jokers included. rk_solve_ex with
+// rack jokers optional keeps a joker back when it adds no numbered tile (rack
+// B10 B11 B12 + joker: the run 10-11-12 places as many numbered tiles as
+// 10-11-12-J), so AUTO saw 3/4 and drew. 1 when solving again with every rack
+// joker forced down could go out: every numbered rack tile went down, some rack
+// joker did not. rackJokers: jokers on my rack; boardJokers: as rkRackTilesPlaced.
+static int rkTurnJokerRetry(const RKResult *r, int rackTotal, int rackJokers, int boardJokers) {
+    if (!r || rackJokers <= 0 || rackTotal <= 0 || r->placed < 0) return 0;
+    if (r->placed != rackTotal - rackJokers) return 0;
+    return rkRackTilesPlaced(r, boardJokers) < rackTotal;
 }
 
 enum { RK_TURN_DRAW = 0, RK_TURN_PLAY = 1 };
@@ -3738,6 +3763,16 @@ static int rkMyRackCount(NSArray *tiles) {
     BOOL goOut = pending && st == RK_SOLVE_OK && rkMyRackCount(tiles) > 0 &&
                  rkRackTilesPlaced(res, 0) == rkMyRackCount(tiles) &&
                  rkResultPoints(res) >= RK_MIN_FIRST_MELD;
+    int rackJokers = 0;
+    for (NSDictionary *t in tiles)
+        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue] && [t[@"j"] boolValue]) rackJokers++;
+    if (pending && !goOut && st == RK_SOLVE_OK && rkTurnJokerRetry(res, rkMyRackCount(tiles), rackJokers, 0)) {
+        // A rack joker was left over: see whether the whole rack goes down with it.
+        RKSolveStatus jst = rkSolveGatheredEx(solveTiles, YES, YES, res, &rec, &nRec);
+        goOut = jst == RK_SOLVE_OK && rkRackTilesPlaced(res, 0) == rkMyRackCount(tiles) &&
+                rkResultPoints(res) >= RK_MIN_FIRST_MELD;
+        RKLOG(@"[turn] joker retry (first meld): %s", goOut ? "goes out" : "no");
+    }
     if (goOut) meldTiles = rkMyRackCount(tiles);
     if (pending && !goOut) {
         int rk[NCOL][NNUM + 1]; int jr = 0;
@@ -3760,6 +3795,19 @@ static int rkMyRackCount(NSArray *tiles) {
     int placed = st == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : 0;
     int points = rkResultPoints(res);
     int choice = rkTurnChoice(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD);
+    if (choice == RK_TURN_DRAW && !pending && st == RK_SOLVE_OK &&
+        rkTurnJokerRetry(res, rackTotal, rackJokers, boardJokers)) {
+        // Every numbered tile fits but a rack joker was left over: solve again with
+        // every joker forced down, and go out if that places the whole rack.
+        RKSolveStatus jst = rkSolveGatheredEx(solveTiles, YES, YES, res, &rec, &nRec);
+        int jplaced = jst == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : -1;
+        RKLOG(@"[turn] joker retry: %d/%d", jplaced, rackTotal);
+        if (jplaced == rackTotal) {
+            placed = jplaced;
+            points = rkResultPoints(res);
+            choice = rkTurnChoice(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD);
+        }
+    }
     RKLOG(@"[turn] decide: firstMeld=%d meldTiles=%d placed=%d/%d points=%d -> %s", fm, meldTiles,
           placed, rackTotal, points,
           choice == RK_TURN_DRAW ? "draw" : pending ? "play (first meld)" : "play (all tiles)");

@@ -66,6 +66,7 @@ default to will sometimes be exactly where you need to reach.
 | `tests/auto_core_test.c` | Host test for AUTO's placement core (the `RK_AUTO_CORE` region; run line in the file) |
 | `tests/first_meld_test.c` | Host test for the fewest-tiles first meld (`rk_first_meld_min`), with a brute-force cross-check |
 | `tests/bot_core_test.c` | Host test for the bot-match gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
+| `tests/joker_go_out_test.c` | Regression test: AUTO goes out when the rack fits only with every rack joker placed (`RK_MATCH_CORE`, `RK_TURN_CORE`) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |
 
 ## Build (Theos, rootless)
