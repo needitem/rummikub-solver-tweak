@@ -1888,11 +1888,16 @@ static int rkCurNameScore(const char *n) {
 //   othersNotAI   other clients whose id does not start with "AI_", -1 unread
 //   competition   my client's CompetitionListing: 0 empty, 1 set, -1 unread
 //   offline       PhotonNetwork.OfflineMode: 1 on, 0 off, -1 unread
+//   soloRoom      1 when the Photon room this match runs in has me as its only
+//                 player and nobody can join (MaxPlayers 1, or closed), 0 when
+//                 someone can, -1 unread. A practice game runs in such a room
+//                 while the phone is online (BaseMultiplayerMaster.StartSinglePlayerGame
+//                 with _roomOptionsForSingle), so OfflineMode is off there.
 //   master        PhotonNetwork.IsMasterClient: 1, 0, -1 unread (rig only)
 //   affectsScore  BaseGameSettings.SinglePlayerAffectsScore: 1, 0, -1 unread (rig only)
 typedef struct {
     int readable, playersType, singleValue, humans, clients, othersNotAI, competition,
-        offline, master, affectsScore;
+        offline, master, affectsScore, soloRoom;
 } RKGateIn;
 
 enum { RK_GATE_OK = 0, RK_GATE_NODATA, RK_GATE_NOTSINGLE, RK_GATE_HUMANS, RK_GATE_NOTAI,
@@ -1906,7 +1911,8 @@ static int rkGateDecide(const RKGateIn *g, int forRig) {
     if (g->humans != 1) return RK_GATE_HUMANS;
     if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
     if (g->competition != 0) return RK_GATE_COMPETITION;
-    if (g->offline != 1) return RK_GATE_ONLINE;
+    // offline, or online in a room only I am in and nobody can join
+    if (g->offline != 1 && g->soloRoom != 1) return RK_GATE_ONLINE;
     if (forRig && g->master != 1) return RK_GATE_NOTMASTER;
     if (forRig && g->affectsScore != 0) return RK_GATE_SCORE;
     return RK_GATE_OK;
@@ -1920,7 +1926,7 @@ static const char *rkGateWhy(int code) {
     case RK_GATE_HUMANS:      return "사람 플레이어가 나 말고도 있음";
     case RK_GATE_NOTAI:       return "상대가 전부 AI가 아님";
     case RK_GATE_COMPETITION: return "대회/경쟁 매치";
-    case RK_GATE_ONLINE:      return "온라인 연결 상태";
+    case RK_GATE_ONLINE:      return "다른 사람이 들어올 수 있는 온라인 방";
     case RK_GATE_NOTMASTER:   return "이 기기가 게임 기준 데이터를 갖고 있지 않음";
     case RK_GATE_SCORE:       return "점수/랭킹에 반영되는 매치";
     default:                  return "알 수 없음";
@@ -2682,6 +2688,53 @@ static int rkPhotonFlag(const char *getter) {
     return *(bool *)((char *)box + 0x10) ? 1 : 0;
 }
 
+// A no-argument getter's value as an int (bool, byte, short or int return types),
+// or -1 when it cannot be read.
+static int rkInvokeInt0(void *obj, void *cls, const char *method) {
+    if (!cls && obj && f_object_get_class) cls = f_object_get_class(obj);
+    void *m = NULL;
+    for (void *k = cls; k && !m && f_class_get_method_from_name; k = rkParent(k))
+        m = f_class_get_method_from_name(k, method, 0);
+    if (!m || !f_method_get_return_type) return -1;
+    const int code = rkTypeCode(f_method_get_return_type(m));
+    BOOL ok = NO;
+    void *box = rkInvoke0(obj, cls, method, &ok);
+    if (!ok || !box) return -1;
+    const char *v = (const char *)box + 0x10;
+    switch (code) {
+    case 0x02: return *(const bool *)v ? 1 : 0;        // bool
+    case 0x04: return *(const int8_t *)v;              // sbyte
+    case 0x05: return *(const uint8_t *)v;             // byte
+    case 0x06: return *(const int16_t *)v;             // short
+    case 0x07: return *(const uint16_t *)v;            // ushort
+    case 0x08: return *(const int32_t *)v;             // int
+    default:   return -1;
+    }
+}
+
+// 1 when PhotonNetwork.CurrentRoom has me as its only player and nobody else can
+// get in (MaxPlayers == 1, or the room is closed); 0 when someone could; -1 when
+// there is no room or it cannot be read. Anything unread counts as "someone could".
+static int rkSoloRoom(void) {
+    void *net = rkPhotonNetwork();
+    if (!net) return -1;
+    BOOL ok = NO;
+    void *room = rkInvoke0(NULL, net, "get_CurrentRoom", &ok);
+    if (!ok || !room) return -1;
+    const int players = rkInvokeInt0(room, NULL, "get_PlayerCount");
+    const int maxP = rkInvokeInt0(room, NULL, "get_MaxPlayers");
+    const int open = rkInvokeInt0(room, NULL, "get_IsOpen");
+    const int solo = players == 1 && (maxP == 1 || open == 0);
+    static int sLast = -9;
+    const int key = players * 10000 + maxP * 10 + open;
+    if (key != sLast) {
+        sLast = key;
+        RKLOG(@"[gate] room players=%d max=%d open=%d -> solo=%d", players, maxP, open, solo);
+    }
+    if (players < 0 || (maxP < 0 && open < 0)) return -1;
+    return solo ? 1 : 0;
+}
+
 // The live RmkbMasterClient and its authoritative game data (BaseMasterClient._gameData).
 static void *rkMasterClient(void **gdOut) {
     *gdOut = NULL;
@@ -2714,7 +2767,7 @@ static int rkBoolMember(void *obj, const char *name) {
 }
 
 static RKGateIn rkBotGateRead(BOOL forRig) {
-    RKGateIn g = { 0, -1, 1, -1, -1, -1, -1, -1, -1, -1 };
+    RKGateIn g = { 0, -1, 1, -1, -1, -1, -1, -1, -1, -1, -1 };
     g.singleValue = rkEnumLiteral("GamePlayersType", "BaseGameData", "Single", 1);
     if (!ensureImages() || !gMyID.length || !f_class_get_parent || !f_object_get_class) return g;
     void *gd = rkGameData();
@@ -2763,6 +2816,7 @@ static RKGateIn rkBotGateRead(BOOL forRig) {
         g.competition = *(int *)((char *)me + sComp) ? 1 : 0;
     }
     g.offline = rkPhotonFlag("get_OfflineMode");
+    g.soloRoom = rkSoloRoom();
     if (forRig) {
         g.master = rkPhotonFlag("get_IsMasterClient");
         void *mgd = NULL;
@@ -2785,9 +2839,9 @@ static int rkBotGate(BOOL forRig) {
     RKGateIn g = rkBotGateRead(forRig);
     int code = rkGateDecide(&g, forRig);
     if (code != sCode[k] || sAt[k] < 0)
-        RKLOG(@"[gate] %s: %@ (type=%d humans=%d clients=%d notAI=%d comp=%d offline=%d master=%d score=%d)",
+        RKLOG(@"[gate] %s: %@ (type=%d humans=%d clients=%d notAI=%d comp=%d offline=%d solo=%d master=%d score=%d)",
               forRig ? "rig" : "auto", [NSString stringWithUTF8String:rkGateWhy(code)], g.playersType, g.humans, g.clients,
-              g.othersNotAI, g.competition, g.offline, g.master, g.affectsScore);
+              g.othersNotAI, g.competition, g.offline, g.soloRoom, g.master, g.affectsScore);
     sAt[k] = now; sCode[k] = code;
     return code;
 }

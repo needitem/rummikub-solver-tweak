@@ -17,9 +17,11 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   reference on 900+ random states.
 - **Bot matches only** — AUTO, the hand overlay and the deck rig work only in a
   match that is known to be you against the game's AI: single-player mode, one
-  human, every other player an `AI_` client, no competition listing, and Photon in
-  offline mode. Anything unread or different (online, a human opponent) keeps them
-  off and says why. The deck rig further needs this device to hold the game's
+  human, every other player an `AI_` client, no competition listing, and either
+  Photon in offline mode or a Photon room that has you as its only player and
+  nobody can join (max players 1, or closed) — a practice game played while the
+  phone is online runs in such a room. Anything unread or different (a room others
+  can join, a human opponent) keeps them off and says why. The deck rig further needs this device to hold the game's
   master copy and a match that does not count toward scores.
 - **Hand overlay** — a floating **👁 손패** toggle rings the tiles in your hand
   that can go out this turn, live, over a transparent pass-through window (the

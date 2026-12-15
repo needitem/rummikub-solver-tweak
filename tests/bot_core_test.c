@@ -16,7 +16,7 @@ static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
 static RKGateIn botMatch(void) {
-    RKGateIn g = { 1, 1, 1, 1, 4, 0, 0, 1, 1, 0 };   // me + 3 AI, offline, master, no score
+    RKGateIn g = { 1, 1, 1, 1, 4, 0, 0, 1, 1, 0, -1 };   // me + 3 AI, offline, master, no score
     return g;
 }
 
@@ -59,6 +59,17 @@ int main(void) {
     g = botMatch(); g.competition = -1;      CHECK(rkGateDecide(&g, 0) == RK_GATE_COMPETITION);
     g = botMatch(); g.offline = 0;           CHECK(rkGateDecide(&g, 0) == RK_GATE_ONLINE);
     g = botMatch(); g.offline = -1;          CHECK(rkGateDecide(&g, 0) == RK_GATE_ONLINE);
+    // practice online: OfflineMode off, but a room nobody else can join
+    g = botMatch(); g.offline = 0; g.soloRoom = 1;  CHECK(rkGateDecide(&g, 0) == RK_GATE_OK);
+                                                    CHECK(rkGateDecide(&g, 1) == RK_GATE_OK);
+    g = botMatch(); g.offline = 0; g.soloRoom = 0;  CHECK(rkGateDecide(&g, 0) == RK_GATE_ONLINE);
+    g = botMatch(); g.offline = -1; g.soloRoom = -1; CHECK(rkGateDecide(&g, 0) == RK_GATE_ONLINE);
+    // a solo room never lifts the other checks
+    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.humans = 2;      CHECK(rkGateDecide(&g, 0) == RK_GATE_HUMANS);
+    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.othersNotAI = 1; CHECK(rkGateDecide(&g, 0) == RK_GATE_NOTAI);
+    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.playersType = 0; CHECK(rkGateDecide(&g, 0) == RK_GATE_NOTSINGLE);
+    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.competition = 1; CHECK(rkGateDecide(&g, 0) == RK_GATE_COMPETITION);
+    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.affectsScore = 1; CHECK(rkGateDecide(&g, 1) == RK_GATE_SCORE);
     // master and score only matter for the rig
     g = botMatch(); g.master = 0;            CHECK(rkGateDecide(&g, 0) == RK_GATE_OK);
                                              CHECK(rkGateDecide(&g, 1) == RK_GATE_NOTMASTER);
