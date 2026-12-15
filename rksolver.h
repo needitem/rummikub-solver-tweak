@@ -760,6 +760,194 @@ static int rk_solve_ex(int board[NCOL][NNUM + 1], int rackAvail[NCOL][NNUM + 1],
     return r->placed;
 }
 
+// ================= First meld: fewest tiles reaching a point target =================
+// rk_first_meld_min() picks, from the rack alone (no board access, as the initial-meld
+// rule requires), a collection of valid sets whose face value is at least minPoints,
+// using as FEW rack tiles as possible. Ties are broken by (1) fewer jokers used, so
+// jokers stay on the rack for later turns, then (2) more points, so the tiles left on
+// the rack are worth less if the round ends. Jokers count as the number they stand in
+// for, as in the game's own sum.
+//
+// rack[c][n]: rack copies per colour 0..3 / number 1..13; jokers: rack jokers.
+// Fills *out like rk_solve_ex (sets[] with jokers in place, place[] = numbered rack
+// tiles to play, colour then number ascending) and returns the number of rack tiles
+// in the meld, jokers included. Returns 0 (empty result, placed = 0) when no meld of
+// minPoints exists. Exact search with pruning; a node cap keeps a pathological rack
+// bounded, in which case the best meld found so far is returned (still valid, maybe
+// not minimal) and *capped (if given) is set to 1.
+enum { RK_FM_RUN = 0, RK_FM_GROUP = 1 };
+typedef struct { unsigned char kind, color, num, len, mask; int pts; } RkFmCand;
+typedef struct { int tiles, jok, pts, n; short pick[RK_MAX_SETS]; } RkFmSol;
+
+static RkFmCand gFmC[4 * 66 + 13 * 5];
+static int gFmN;
+static int gFmCnt[NCOL][NNUM + 1], gFmJ, gFmMin;
+static long gFmNodes, gFmCap;
+static RkFmSol gFmCur, gFmBest;
+
+// Take the tiles of candidate k (real copies first, jokers for the gaps). Returns the
+// jokers it took, or -1 (and takes nothing) when the rack cannot supply it.
+static int rkFmTake(const RkFmCand *k) {
+    int need = 0;
+    if (k->kind == RK_FM_RUN) {
+        for (int n = k->num; n < k->num + k->len; n++) if (!gFmCnt[k->color][n]) need++;
+        if (need > gFmJ) return -1;
+        for (int n = k->num; n < k->num + k->len; n++) if (gFmCnt[k->color][n]) gFmCnt[k->color][n]--;
+    } else {
+        for (int c = 0; c < NCOL; c++) if ((k->mask >> c & 1) && !gFmCnt[c][k->num]) need++;
+        if (need > gFmJ) return -1;
+        for (int c = 0; c < NCOL; c++) if ((k->mask >> c & 1) && gFmCnt[c][k->num]) gFmCnt[c][k->num]--;
+    }
+    gFmJ -= need;
+    return need;
+}
+
+static void rkFmGive(const RkFmCand *k, int jok, const unsigned char *real) {
+    gFmJ += jok;
+    if (k->kind == RK_FM_RUN) {
+        for (int q = 0; q < k->len; q++) if (real[q]) gFmCnt[k->color][k->num + q]++;
+    } else {
+        for (int c = 0; c < NCOL; c++) if (real[c]) gFmCnt[c][k->num]++;
+    }
+}
+
+static int rkFmBetter(const RkFmSol *a, const RkFmSol *b) {   // a strictly better than b
+    if (a->tiles != b->tiles) return a->tiles < b->tiles;
+    if (a->jok != b->jok) return a->jok < b->jok;
+    return a->pts > b->pts;
+}
+
+static void rkFmDfs(int from) {
+    if (++gFmNodes > gFmCap) return;
+    if (gFmCur.pts >= gFmMin) {                       // more sets only add tiles
+        if (rkFmBetter(&gFmCur, &gFmBest)) gFmBest = gFmCur;
+        return;
+    }
+    const int need = gFmMin - gFmCur.pts;
+    const int extra = need > 39 ? (need + 12) / 13 : 3;   // a set has >= 3 tiles, <= 13 each
+    if (gFmCur.tiles + extra > gFmBest.tiles) return;
+    int left = gFmJ * NNUM;                            // upper bound on points still available
+    for (int c = 0; c < NCOL; c++) for (int n = 1; n <= NNUM; n++) left += gFmCnt[c][n] * n;
+    if (left < need) return;
+    if (gFmCur.n >= RK_MAX_SETS) return;
+    for (int i = from; i < gFmN; i++) {
+        const RkFmCand *k = &gFmC[i];
+        if (gFmCur.tiles + k->len > gFmBest.tiles) continue;
+        unsigned char real[NNUM];
+        if (k->kind == RK_FM_RUN) for (int q = 0; q < k->len; q++) real[q] = gFmCnt[k->color][k->num + q] > 0;
+        else for (int c = 0; c < NCOL; c++) real[c] = (k->mask >> c & 1) && gFmCnt[c][k->num] > 0;
+        const int jk = rkFmTake(k);
+        if (jk < 0) continue;
+        gFmCur.pick[gFmCur.n++] = (short)i;
+        gFmCur.tiles += k->len; gFmCur.jok += jk; gFmCur.pts += k->pts;
+        rkFmDfs(i);                                     // i again: a second copy may repeat it
+        gFmCur.n--; gFmCur.tiles -= k->len; gFmCur.jok -= jk; gFmCur.pts -= k->pts;
+        rkFmGive(k, jk, real);
+        if (gFmNodes > gFmCap) return;
+    }
+}
+
+static int rkFmCandCmp(const void *pa, const void *pb) {   // points per tile, then points
+    const RkFmCand *a = (const RkFmCand *)pa, *b = (const RkFmCand *)pb;
+    const int l = a->pts * b->len, r = b->pts * a->len;
+    if (l != r) return l > r ? -1 : 1;
+    if (a->pts != b->pts) return a->pts > b->pts ? -1 : 1;
+    if (a->kind != b->kind) return a->kind < b->kind ? -1 : 1;
+    if (a->num != b->num) return a->num < b->num ? -1 : 1;
+    if (a->color != b->color) return a->color < b->color ? -1 : 1;
+    return a->mask < b->mask ? -1 : (a->mask > b->mask);
+}
+
+static int rk_first_meld_min_ex(const int rack[NCOL][NNUM + 1], int jokers, int minPoints,
+                                RKResult *out, long nodeCap, int *capped) {
+    if (capped) *capped = 0;
+    if (out) { out->placed = 0; out->nSets = 0; out->nPlace = 0; }
+    if (jokers < 0) jokers = 0;
+    int total = jokers;
+    for (int c = 0; c < NCOL; c++) for (int n = 1; n <= NNUM; n++) {
+        gFmCnt[c][n] = rack[c][n] < 0 ? 0 : rack[c][n];
+        total += gFmCnt[c][n];
+    }
+    gFmJ = jokers; gFmMin = minPoints;
+    // candidates: every run (colour, start, length) and every group (number, colour set)
+    // that the rack can supply with its jokers filling the gaps
+    gFmN = 0;
+    for (int c = 0; c < NCOL; c++)
+        for (int s = 1; s <= NNUM - 2; s++)
+            for (int len = 3; s + len - 1 <= NNUM; len++) {
+                int gaps = 0, pts = 0;
+                for (int n = s; n < s + len; n++) { gaps += !gFmCnt[c][n]; pts += n; }
+                if (gaps > jokers || gaps == len) continue;
+                RkFmCand k = { RK_FM_RUN, (unsigned char)c, (unsigned char)s, (unsigned char)len, 0, pts };
+                gFmC[gFmN++] = k;
+            }
+    static const unsigned char masks[5] = { 0x7, 0xb, 0xd, 0xe, 0xf };
+    for (int n = 1; n <= NNUM; n++)
+        for (int m = 0; m < 5; m++) {
+            int gaps = 0, len = 0;
+            for (int c = 0; c < NCOL; c++) if (masks[m] >> c & 1) { len++; gaps += !gFmCnt[c][n]; }
+            if (gaps > jokers || gaps == len) continue;
+            RkFmCand k = { RK_FM_GROUP, 0, (unsigned char)n, (unsigned char)len, masks[m], n * len };
+            gFmC[gFmN++] = k;
+        }
+    qsort(gFmC, (size_t)gFmN, sizeof(RkFmCand), rkFmCandCmp);
+
+    memset(&gFmCur, 0, sizeof gFmCur);
+    memset(&gFmBest, 0, sizeof gFmBest);
+    gFmBest.tiles = total + 1;                         // "none yet": worse than any real meld
+    gFmNodes = 0; gFmCap = nodeCap > 0 ? nodeCap : 4000000;
+    if (minPoints > 0 && total >= 3) rkFmDfs(0);
+    if (capped && gFmNodes > gFmCap) *capped = 1;
+    if (gFmBest.tiles > total || gFmBest.n == 0) return 0;
+
+    if (out) {
+        // replay the picks on a fresh copy of the rack to place real tiles and jokers
+        for (int c = 0; c < NCOL; c++) for (int n = 1; n <= NNUM; n++)
+            gFmCnt[c][n] = rack[c][n] < 0 ? 0 : rack[c][n];
+        gFmJ = jokers;
+        int used[NCOL][NNUM + 1]; memset(used, 0, sizeof used);
+        for (int p = 0; p < gFmBest.n; p++) {
+            const RkFmCand *k = &gFmC[gFmBest.pick[p]];
+            RKSet *s = &out->sets[out->nSets++];
+            memset(s, 0, sizeof *s);
+            s->kind = k->kind == RK_FM_RUN ? RK_SET_RUN : RK_SET_GROUP;
+            s->n = k->len; s->num = k->num;
+            if (k->kind == RK_FM_RUN) {
+                s->color = (signed char)k->color;
+                for (int q = 0; q < k->len; q++) {
+                    const int n = k->num + q;
+                    RKTile *t = &s->t[q];
+                    t->color = (signed char)k->color; t->num = (unsigned char)n;
+                    if (gFmCnt[k->color][n]) { gFmCnt[k->color][n]--; used[k->color][n]++; t->joker = 0; }
+                    else { gFmJ--; t->joker = 1; }
+                }
+            } else {
+                s->color = -1;
+                int q = 0, jk = 0;
+                for (int c = 0; c < NCOL; c++) if (k->mask >> c & 1) {
+                    if (gFmCnt[c][k->num]) {
+                        gFmCnt[c][k->num]--; used[c][k->num]++;
+                        RKTile *t = &s->t[q++]; t->color = (signed char)c; t->num = k->num; t->joker = 0;
+                    } else jk++;
+                }
+                for (; jk > 0; jk--) { RKTile *t = &s->t[q++]; t->color = -1; t->num = k->num; t->joker = 1; gFmJ--; }
+            }
+        }
+        for (int c = 0; c < NCOL; c++)
+            for (int n = 1; n <= NNUM; n++)
+                for (int u = 0; u < used[c][n] && out->nPlace < RK_MAX_PLACE; u++) {
+                    RKTile *t = &out->place[out->nPlace++];
+                    t->color = (signed char)c; t->num = (unsigned char)n; t->joker = 0;
+                }
+        out->placed = out->nPlace;
+    }
+    return gFmBest.tiles;
+}
+
+static int rk_first_meld_min(const int rack[NCOL][NNUM + 1], int jokers, int minPoints, RKResult *out) {
+    return rk_first_meld_min_ex(rack, jokers, minPoints, out, 0, NULL);
+}
+
 // ---- text rendering ----
 // Writer with snprintf semantics over the whole buffer: p counts every character
 // produced, only those before cap-1 are stored.

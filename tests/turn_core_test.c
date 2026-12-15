@@ -84,44 +84,60 @@ int main(void) {
         CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 3, 0, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
     }
 
-    // first-meld floor: retry without low numbers until 30 points
+    // first meld: the fewest rack tiles that reach 30 points (rkFirstMeldPick)
     {
         int rack[NCOL][NNUM + 1];
         static RKResult res;
         memset(rack, 0, sizeof rack);
         rack[2][10] = rack[2][11] = rack[2][12] = 1;               // red 10-11-12 = 33
-        CHECK(rkFirstMeldFloor(rack, 0, RK_MIN_FIRST_MELD, &res) == 1);
+        CHECK(rkFirstMeldPick(rack, 0, RK_MIN_FIRST_MELD, &res) == 3);
+        CHECK(res.placed == 3 && rkResultPoints(&res) == 33);
         memset(rack, 0, sizeof rack);
         rack[2][8] = rack[2][9] = rack[2][10] = 1;                 // red 8-9-10 = 27, or
         rack[0][10] = rack[1][10] = 1;                             // the 10s group = 30
-        int f = rkFirstMeldFloor(rack, 0, RK_MIN_FIRST_MELD, &res);
-        CHECK(f == 1 || f == 9);
+        CHECK(rkFirstMeldPick(rack, 0, RK_MIN_FIRST_MELD, &res) == 3);
         CHECK(res.placed == 3 && rkResultPoints(&res) == 30);
+        CHECK(res.nSets == 1 && res.sets[0].kind == RK_SET_GROUP);
         CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 5, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+        // a long run plays only the part it needs: black 1..13 -> 11-12-13 (36)
+        memset(rack, 0, sizeof rack);
+        for (int n = 1; n <= NNUM; n++) rack[0][n] = 1;
+        CHECK(rkFirstMeldPick(rack, 0, RK_MIN_FIRST_MELD, &res) == 3);
+        CHECK(rkResultPoints(&res) == 36 && rkRackTilesPlaced(&res, 0) == 3);
+        // nothing reaches 30
         memset(rack, 0, sizeof rack);
         rack[0][1] = rack[0][2] = rack[0][3] = 1;                  // black 1-2-3: 6 points
         rack[1][7] = rack[3][13] = 1;
-        CHECK(rkFirstMeldFloor(rack, 0, RK_MIN_FIRST_MELD, &res) == 0);
+        CHECK(rkFirstMeldPick(rack, 0, RK_MIN_FIRST_MELD, &res) == 0);
+        CHECK(res.placed == 0 && res.nSets == 0);
+        CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 5, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_DRAW);
+        // a joker is used only when it is needed: blue 9-10 + joker = 30
         memset(rack, 0, sizeof rack);
-        rack[0][1] = rack[0][2] = rack[0][3] = 1;                  // black 1-2-3 (6) and
-        rack[1][9] = rack[1][10] = 1;                              // blue 9-10 + joker = 30
-        f = rkFirstMeldFloor(rack, 1, RK_MIN_FIRST_MELD, &res);
-        CHECK(f >= 1 && rkResultPoints(&res) >= 30);
-        // the joker goes to red 1-?-3-4 (10 points) in the plain solve, but the
-        // 11s group (blue 11, black 11, joker) makes 33: the floor finds it
+        rack[0][1] = rack[0][2] = rack[0][3] = 1;
+        rack[1][9] = rack[1][10] = 1;
+        CHECK(rkFirstMeldPick(rack, 1, RK_MIN_FIRST_MELD, &res) == 3);
+        CHECK(rkResultPoints(&res) >= 30 && rkJokersInSets(&res) == 1);
+        CHECK(rkRackTilesPlaced(&res, 0) == 3);
+        // same tile count with and without a joker: the joker stays on the rack
         memset(rack, 0, sizeof rack);
-        rack[1][11] = rack[3][11] = 1;
-        rack[2][1] = rack[2][3] = rack[2][4] = 1;
-        {
-            int b0[NCOL][NNUM + 1]; memset(b0, 0, sizeof b0);
-            rk_solve_ex(b0, rack, 0, 1, &res);
-            CHECK(rkResultPoints(&res) < 30);
-        }
-        CHECK(rkFirstMeldFloor(rack, 1, RK_MIN_FIRST_MELD, &res) == 2);
-        CHECK(rkResultPoints(&res) >= 30);
-        CHECK(rkTurnChoice(rkRackTilesPlaced(&res, 0), 6, 1, rkResultPoints(&res), RK_MIN_FIRST_MELD) == RK_TURN_PLAY);
+        rack[3][11] = rack[3][12] = rack[3][13] = 1;               // yellow 11-12-13 = 36
+        rack[1][12] = rack[1][13] = 1;                             // blue 12-13 + joker = 36
+        CHECK(rkFirstMeldPick(rack, 1, RK_MIN_FIRST_MELD, &res) == 3);
+        CHECK(rkJokersInSets(&res) == 0 && rkResultPoints(&res) == 36);
+        // same count, no jokers: more points wins (13s group 39 over yellow 9-10-11 30)
         memset(rack, 0, sizeof rack);
-        CHECK(rkFirstMeldFloor(rack, 2, RK_MIN_FIRST_MELD, &res) == 0);   // jokers alone
+        rack[3][9] = rack[3][10] = rack[3][11] = 1;
+        rack[0][13] = rack[1][13] = rack[2][13] = 1;
+        CHECK(rkFirstMeldPick(rack, 0, RK_MIN_FIRST_MELD, &res) == 3);
+        CHECK(rkResultPoints(&res) == 39);
+        // two sets when no single set reaches 30: black 1-2-3-4-5 (15) + red 4-5-6 (15)
+        memset(rack, 0, sizeof rack);
+        for (int n = 1; n <= 5; n++) rack[0][n] = 1;
+        rack[2][4] = rack[2][5] = rack[2][6] = 1;
+        CHECK(rkFirstMeldPick(rack, 0, RK_MIN_FIRST_MELD, &res) == 8);
+        CHECK(rkResultPoints(&res) == 30 && res.nSets == 2);
+        memset(rack, 0, sizeof rack);
+        CHECK(rkFirstMeldPick(rack, 2, RK_MIN_FIRST_MELD, &res) == 0);   // jokers alone
     }
 
     RKTurn t; memset(&t, 0, sizeof t);

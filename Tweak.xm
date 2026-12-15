@@ -1782,27 +1782,16 @@ static int rkTurnChoice(int rackPlaced, int rackTotal, int firstMeldPending, int
     return rackPlaced == rackTotal ? RK_TURN_PLAY : RK_TURN_DRAW;
 }
 
-// Before my first meld: the solver maximises tiles, not points, so its pick can
-// fall short of minMeld while another meld reaches it (red 8-9-10 = 27 beside
-// the 10s group red/blue/black 10 = 30 share red 10; both use 3 tiles). Leaving
-// the low numbers out steers it to the high sets. Returns the smallest floor t in
-// 1..NNUM whose rack (numbered tiles >= t, every joker kept) solves to at least
-// minMeld points, 0 if none does. 1 means the plain rack solve already reaches it.
-// scratch receives the last solve.
-static int rkFirstMeldFloor(const int rack[NCOL][NNUM + 1], int jokers, int minMeld,
-                            RKResult *scratch) {
-    int board[NCOL][NNUM + 1], sub[NCOL][NNUM + 1];
-    memset(board, 0, sizeof(board));
-    for (int t = 1; t <= NNUM; t++) {
-        int any = 0;
-        memset(sub, 0, sizeof(sub));
-        for (int c = 0; c < NCOL; c++)
-            for (int n = t; n <= NNUM; n++) { sub[c][n] = rack[c][n]; any += rack[c][n]; }
-        if (!any) break;
-        if (rk_solve_ex(board, sub, 0, jokers, scratch) > 0 && rkResultPoints(scratch) >= minMeld)
-            return t;
-    }
-    return 0;
+// Before my first meld: play as few rack tiles as possible that still reach
+// minMeld points (rk_first_meld_min in rksolver.h), instead of everything the rack
+// can form. Ties: fewer jokers, then more points. Returns the rack tiles played
+// (jokers included), 0 when no meld reaches minMeld; out holds the meld (placed =
+// numbered tiles, as rk_solve_ex reports it), or is empty.
+static int rkFirstMeldPick(const int rack[NCOL][NNUM + 1], int jokers, int minMeld,
+                           RKResult *out) {
+    int n = rk_first_meld_min(rack, jokers, minMeld, out);
+    if (n <= 0) { out->placed = 0; out->nSets = 0; out->nPlace = 0; return 0; }
+    return n;
 }
 
 enum { RK_PH_IDLE = 0,      // waiting for my turn
@@ -1884,6 +1873,134 @@ static int rkCurNameScore(const char *n) {
     return (rkHasCI(n, "Current") || rkHasCI(n, "Turn") || rkHasCI(n, "Active")) ? s : -1;
 }
 // RK_TURN_CORE_END
+
+// RK_GATE_CORE_BEGIN
+// Bot matches only. Everything the tweak does to a match (AUTO, the hand overlay,
+// the deck rig) is allowed only when the match is known to be me against the
+// game's AI and nobody else: anything unread, unknown or online keeps it off
+// (fail closed). The facts come from the game at runtime (rkBotGateRead); the
+// decision is here so it can be tested on its own.
+//   readable      1 when the game data and my client were found
+//   playersType   BaseGameData.PlayersType (GamePlayersType)
+//   singleValue   GamePlayersType.Single (1 in this build)
+//   humans        BaseGameData.GetHumanCount(), -1 unread
+//   clients       clients in the match, -1 unread
+//   othersNotAI   other clients whose id does not start with "AI_", -1 unread
+//   competition   my client's CompetitionListing: 0 empty, 1 set, -1 unread
+//   offline       PhotonNetwork.OfflineMode: 1 on, 0 off, -1 unread
+//   master        PhotonNetwork.IsMasterClient: 1, 0, -1 unread (rig only)
+//   affectsScore  BaseGameSettings.SinglePlayerAffectsScore: 1, 0, -1 unread (rig only)
+typedef struct {
+    int readable, playersType, singleValue, humans, clients, othersNotAI, competition,
+        offline, master, affectsScore;
+} RKGateIn;
+
+enum { RK_GATE_OK = 0, RK_GATE_NODATA, RK_GATE_NOTSINGLE, RK_GATE_HUMANS, RK_GATE_NOTAI,
+       RK_GATE_COMPETITION, RK_GATE_ONLINE, RK_GATE_NOTMASTER, RK_GATE_SCORE };
+
+// forRig: the deck rig also needs this device to hold the master copy of the game
+// and a match whose result does not count toward scores.
+static int rkGateDecide(const RKGateIn *g, int forRig) {
+    if (!g || !g->readable) return RK_GATE_NODATA;
+    if (g->playersType != g->singleValue) return RK_GATE_NOTSINGLE;
+    if (g->humans != 1) return RK_GATE_HUMANS;
+    if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
+    if (g->competition != 0) return RK_GATE_COMPETITION;
+    if (g->offline != 1) return RK_GATE_ONLINE;
+    if (forRig && g->master != 1) return RK_GATE_NOTMASTER;
+    if (forRig && g->affectsScore != 0) return RK_GATE_SCORE;
+    return RK_GATE_OK;
+}
+
+static const char *rkGateWhy(int code) {
+    switch (code) {
+    case RK_GATE_OK:          return "봇전";
+    case RK_GATE_NODATA:      return "대전 정보를 못 읽음";
+    case RK_GATE_NOTSINGLE:   return "싱글(봇전) 모드가 아님";
+    case RK_GATE_HUMANS:      return "사람 플레이어가 나 말고도 있음";
+    case RK_GATE_NOTAI:       return "상대가 전부 AI가 아님";
+    case RK_GATE_COMPETITION: return "대회/경쟁 매치";
+    case RK_GATE_ONLINE:      return "온라인 연결 상태";
+    case RK_GATE_NOTMASTER:   return "이 기기가 게임 기준 데이터를 갖고 있지 않음";
+    case RK_GATE_SCORE:       return "점수/랭킹에 반영되는 매치";
+    default:                  return "알 수 없음";
+    }
+}
+// RK_GATE_CORE_END
+
+// RK_RIG_CORE_BEGIN
+// Deck rig plan: 14 tiles for my opening hand that form four runs of 4, 4, 3 and 3
+// tiles in four different colours (so the whole hand can go down on the first
+// turn), taken only from tiles that are actually available to me: my rack plus the
+// draw stack (avail[c][n], numbered tiles only; opponents' tiles are never used).
+// Highest total wins; ties keep the first found. out[i] = {colour, number 1..13},
+// listed run by run. Returns the points, or 0 when no such hand is available.
+static int rkRigPlan(const int avail[NCOL][NNUM + 1], int out[14][2]) {
+    static const int perm[24][4] = {
+        {0,1,2,3},{0,1,3,2},{0,2,1,3},{0,2,3,1},{0,3,1,2},{0,3,2,1},
+        {1,0,2,3},{1,0,3,2},{1,2,0,3},{1,2,3,0},{1,3,0,2},{1,3,2,0},
+        {2,0,1,3},{2,0,3,1},{2,1,0,3},{2,1,3,0},{2,3,0,1},{2,3,1,0},
+        {3,0,1,2},{3,0,2,1},{3,1,0,2},{3,1,2,0},{3,2,0,1},{3,2,1,0} };
+    static const int lens[4] = { 4, 4, 3, 3 };
+    int best = 0, bestP = -1, bestS[4] = { 0, 0, 0, 0 };
+    for (int p = 0; p < 24; p++) {
+        // each run's colour is fixed by the permutation; the best start per run is
+        // independent of the others (different colours never share a tile)
+        int tot = 0, st[4], ok = 1;
+        for (int r = 0; r < 4 && ok; r++) {
+            const int c = perm[p][r], L = lens[r];
+            int bs = 0, bp = 0;
+            for (int s = NNUM - L + 1; s >= 1; s--) {
+                int good = 1, pts = 0;
+                for (int n = s; n < s + L; n++) { if (avail[c][n] < 1) { good = 0; break; } pts += n; }
+                if (good && pts > bp) { bp = pts; bs = s; }
+            }
+            if (!bs) ok = 0; else { st[r] = bs; tot += bp; }
+        }
+        if (ok && tot > best) { best = tot; bestP = p; for (int r = 0; r < 4; r++) bestS[r] = st[r]; }
+    }
+    if (bestP < 0) return 0;
+    int k = 0;
+    for (int r = 0; r < 4; r++)
+        for (int n = bestS[r]; n < bestS[r] + lens[r]; n++) { out[k][0] = perm[bestP][r]; out[k][1] = n; k++; }
+    return best;
+}
+
+// Which of my rack tiles stay and which must be swapped for a stack tile.
+// rack[i] / stack[j] = {colour, number, joker}. plan = rkRigPlan's 14 tiles.
+// keep[i] = 1 for rack tiles that already fill a plan slot. For every other rack
+// tile, give[k] = rack index and take[k] = stack index of a stack tile that fills
+// a missing slot (k < return value). Returns the number of swaps, or -1 when the
+// plan cannot be completed (then nothing is to be changed).
+static int rkRigMatch(const int rack[][3], int nRack, const int stack[][3], int nStack,
+                      const int plan[14][2], int *keep, int *give, int *take) {
+    int need[NCOL][NNUM + 1];
+    memset(need, 0, sizeof need);
+    for (int i = 0; i < 14; i++) need[plan[i][0]][plan[i][1]]++;
+    for (int i = 0; i < nRack; i++) {
+        keep[i] = 0;
+        const int c = rack[i][0], n = rack[i][1];
+        if (rack[i][2] || c < 0 || c >= NCOL || n < 1 || n > NNUM) continue;
+        if (need[c][n] > 0) { need[c][n]--; keep[i] = 1; }
+    }
+    int nSwap = 0, used[256];
+    if (nStack > 256) nStack = 256;
+    memset(used, 0, sizeof used);
+    int ri = 0;
+    for (int c = 0; c < NCOL; c++)
+        for (int n = 1; n <= NNUM; n++)
+            while (need[c][n] > 0) {
+                int j = -1;
+                for (int q = 0; q < nStack; q++)
+                    if (!used[q] && !stack[q][2] && stack[q][0] == c && stack[q][1] == n) { j = q; break; }
+                while (ri < nRack && keep[ri]) ri++;
+                if (j < 0 || ri >= nRack) return -1;
+                used[j] = 1; give[nSwap] = ri; take[nSwap] = j; nSwap++; ri++;
+                need[c][n]--;
+            }
+    return nSwap;
+}
+// RK_RIG_CORE_END
 
 // Lean live read for the AUTO tick: card id, location and grid cell of every
 // tile, straight from the view's TileContainer[] and each container's Card —
@@ -2003,6 +2120,25 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
     void *cam = f_runtime_invoke(mMain, NULL, NULL, &exc);
     if (!cam) { return nil; }
 
+    // WorldToScreenPoint answers in the pixels Unity renders at, which need not be
+    // the window's pixels: games often render below native resolution
+    // (Screen.SetResolution). Dividing by the UIKit scale then put every ring off
+    // the tile, further out toward the right and top. Map through Unity's own
+    // screen height instead; fall back to the UIKit scale when it cannot be read.
+    CGFloat k = 1.0 / (scale > 0 ? scale : 1.0);
+    {
+        static void *sScrH = NULL; static BOOL sTried = NO;
+        if (!sTried) {
+            sTried = YES;
+            void *scrC = f_class_from_name(gCoreImg, "UnityEngine", "Screen");
+            sScrH = scrC ? f_class_get_method_from_name(scrC, "get_height", 0) : NULL;
+        }
+        void *e2 = NULL;
+        void *hb = sScrH ? f_runtime_invoke(sScrH, NULL, NULL, &e2) : NULL;
+        int sh = (hb && !e2) ? *(int *)((char *)hb + 0x10) : 0;
+        if (sh > 0 && winHpoints > 0) k = winHpoints / (CGFloat)sh;
+    }
+
     NSMutableArray *out = [NSMutableArray array];
     for (size_t i = 0; i < cnt; i++) {
         void *tcInst = elems[i]; if (!tcInst) continue;
@@ -2028,14 +2164,14 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         void *scrBox = f_runtime_invoke(mW2S, cam, pW2S, &exc); if (!scrBox) continue;
         float *sp = (float*)((char*)scrBox + 0x10);
         if (sp[2] <= 0) continue;                         // behind camera
-        CGFloat x = sp[0] / scale;
-        CGFloat y = winHpoints - sp[1] / scale;           // flip Unity y-up -> UIKit
+        CGFloat x = sp[0] * k;
+        CGFloat y = winHpoints - sp[1] * k;               // flip Unity y-up -> UIKit
         NSString *os = owner ? decodeString(owner) : @"";
         BOOL faceUp = *(bool*)((char*)tcInst + OFF.tc_IsFaceUp);
         [out addObject:@{ @"c": @(color), @"n": @(num), @"j": @(joker),
                           @"loc": @(loc), @"owner": os, @"up": @(faceUp),
                           @"id": @(cardID), @"gx": @(posX), @"gy": @(posY),
-                          @"cptr": @((uintptr_t)card),
+                          @"cptr": @((uintptr_t)card), @"tc": @((uintptr_t)tcInst),
                           @"cx": @(curX), @"cy": @(curY), @"cloc": @(curLoc),
                           @"p": [NSValue valueWithCGPoint:CGPointMake(x, y)] }];
     }
@@ -2440,6 +2576,227 @@ static int rkFirstMeldPending(void) {
     return *(bool *)((char *)me + sOff) ? 0 : 1;
 }
 
+// ================= Bot matches only (see RK_GATE_CORE) =================
+// Reads the facts rkGateDecide needs. Every read that fails leaves its value at
+// "unknown", which rkGateDecide treats as "not a bot match".
+
+// instance or static method with no arguments, by name up the class chain
+static void *rkInvoke0(void *obj, void *cls, const char *method, BOOL *ok) {
+    *ok = NO;
+    if (!f_class_get_method_from_name || !f_runtime_invoke) return NULL;
+    if (!cls && obj && f_object_get_class) cls = f_object_get_class(obj);
+    void *m = NULL;
+    for (void *k = cls; k && !m; k = rkParent(k)) m = f_class_get_method_from_name(k, method, 0);
+    if (!m) return NULL;
+    void *exc = NULL;
+    void *r = f_runtime_invoke(m, obj, NULL, &exc);
+    if (exc) return NULL;
+    *ok = YES;
+    return r;
+}
+
+// Offset and IL2CPP type code of a named instance field on cls or a parent.
+static BOOL rkFieldInfo(void *cls, const char *name, size_t *off, int *code) {
+    for (void *k = cls; k; k = rkParent(k)) {
+        void *iter = NULL, *f;
+        while ((f = f_class_get_fields(k, &iter))) {
+            if (f_field_get_flags(f) & 0x10) continue;
+            const char *fn = f_field_get_name(f);
+            if (!fn || strcmp(fn, name) != 0) continue;
+            *off = f_field_get_offset(f);
+            if (code) *code = rkTypeCode(f_field_get_type(f));
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// A List<T> or T[]: its element pointers and count.
+static BOOL rkListItems(void *obj, void ***items, int *n) {
+    *items = NULL; *n = 0;
+    if (!obj || !f_object_get_class || !f_array_length) return NO;
+    const char *cn = f_class_get_name(f_object_get_class(obj));
+    if (!cn) return NO;
+    if (strstr(cn, "[]")) {
+        size_t len = f_array_length(obj);
+        if (len > 4096) return NO;
+        *items = (void **)((char *)obj + 0x20); *n = (int)len;
+        return YES;
+    }
+    if (strncmp(cn, "List`1", 6) == 0) {
+        void *arr = *(void **)((char *)obj + 0x10);         // List<T>._items
+        int sz = *(int *)((char *)obj + 0x18);              // List<T>._size
+        if (!arr || sz < 0 || (size_t)sz > f_array_length(arr)) return NO;
+        *items = (void **)((char *)arr + 0x20); *n = sz;
+        return YES;
+    }
+    return NO;
+}
+
+// A member of an enum, by name (the enum is looked up at top level, then nested
+// in hostCls). Falls back to the value this build's metadata gives.
+static int rkEnumLiteral(const char *enumName, const char *hostCls, const char *member, int fallback) {
+    void *ec = f_class_from_name(gAsmImg, "", enumName);
+    if (!ec && hostCls && f_class_get_nested_types) {
+        void *host = f_class_from_name(gAsmImg, "", hostCls);
+        void *iter = NULL, *nc;
+        while (host && (nc = f_class_get_nested_types(host, &iter))) {
+            const char *nn = f_class_get_name(nc);
+            if (nn && strcmp(nn, enumName) == 0) { ec = nc; break; }
+        }
+    }
+    if (!ec || !f_field_static_get_value) return fallback;
+    void *fi = NULL, *f;
+    while ((f = f_class_get_fields(ec, &fi))) {
+        if (!(f_field_get_flags(f) & 0x10)) continue;
+        const char *fn = f_field_get_name(f);
+        if (fn && strcmp(fn, member) == 0) { int v = fallback; f_field_static_get_value(f, &v); return v; }
+    }
+    return fallback;
+}
+
+// Photon.Pun.PhotonNetwork, in whichever assembly holds it.
+static void *rkPhotonNetwork(void) {
+    static void *sNet = NULL; static BOOL sTried = NO;
+    if (sNet || sTried) return sNet;
+    sTried = YES;
+    void *dom = f_domain_get ? f_domain_get() : NULL;
+    size_t n = 0; void **as = dom ? f_domain_get_assemblies(dom, &n) : NULL;
+    for (size_t i = 0; as && i < n && !sNet; i++) {
+        const void *im = f_assembly_get_image(as[i]);
+        if (!im) continue;
+        sNet = f_class_from_name(im, "Photon.Pun", "PhotonNetwork");
+        if (!sNet) sNet = f_class_from_name(im, "", "PhotonNetwork");
+    }
+    if (!sNet) RKLOG(@"[gate] PhotonNetwork not found");
+    return sNet;
+}
+
+// PhotonNetwork's static bool getter: 1, 0, or -1 when it cannot be read.
+static int rkPhotonFlag(const char *getter) {
+    void *net = rkPhotonNetwork();
+    if (!net) return -1;
+    BOOL ok = NO;
+    void *box = rkInvoke0(NULL, net, getter, &ok);
+    if (!ok || !box) return -1;
+    return *(bool *)((char *)box + 0x10) ? 1 : 0;
+}
+
+// The live RmkbMasterClient and its authoritative game data (BaseMasterClient._gameData).
+static void *rkMasterClient(void **gdOut) {
+    *gdOut = NULL;
+    void *cls = f_class_from_name(gAsmImg, "", "RmkbMasterClient");
+    static size_t sOff = 0;
+    if (!sOff && cls) rkFieldInfo(cls, "_gameData", &sOff, NULL);
+    if (!cls || !sOff) return NULL;
+    size_t n = 0;
+    void **objs = rkLiveObjects(cls, &n);
+    for (size_t i = 0; objs && i < n; i++) {
+        if (!objs[i]) continue;
+        void *gd = *(void **)((char *)objs[i] + sOff);
+        if (gd && rkDerives(f_object_get_class(gd), "RmkbGameData")) { *gdOut = gd; return objs[i]; }
+    }
+    return NULL;
+}
+
+// 1/0 for a bool field or getter on obj, -1 when neither is there.
+static int rkBoolMember(void *obj, const char *name) {
+    if (!obj) return -1;
+    size_t off = 0; int code = -1;
+    if (rkFieldInfo(f_object_get_class(obj), name, &off, &code) && code == RK_T_BOOL)
+        return *(bool *)((char *)obj + off) ? 1 : 0;
+    char getter[96];
+    snprintf(getter, sizeof getter, "get_%s", name);
+    BOOL ok = NO;
+    void *box = rkInvoke0(obj, NULL, getter, &ok);
+    if (!ok || !box) return -1;
+    return *(bool *)((char *)box + 0x10) ? 1 : 0;
+}
+
+static RKGateIn rkBotGateRead(BOOL forRig) {
+    RKGateIn g = { 0, -1, 1, -1, -1, -1, -1, -1, -1, -1 };
+    g.singleValue = rkEnumLiteral("GamePlayersType", "BaseGameData", "Single", 1);
+    if (!ensureImages() || !gMyID.length || !f_class_get_parent || !f_object_get_class) return g;
+    void *gd = rkGameData();
+    void *me = rkMyClient();
+    if (!gd || !me) return g;
+    g.readable = 1;
+    static size_t sPT = 0, sClients = 0;
+    static BOOL sRes = NO;
+    if (!sRes) {
+        sRes = YES;
+        void *bgd = f_class_from_name(gAsmImg, "", "BaseGameData");
+        if (!rkFieldInfo(bgd, "PlayersType", &sPT, NULL)) sPT = 0;
+        if (!rkFieldInfo(bgd, "Clients", &sClients, NULL)) sClients = 0;
+        RKLOG(@"[gate] BaseGameData PlayersType@0x%zx Clients@0x%zx Single=%d", sPT, sClients, g.singleValue);
+    }
+    if (sPT) g.playersType = *(int *)((char *)gd + sPT);
+    BOOL ok = NO;
+    void *box = rkInvoke0(gd, NULL, "GetHumanCount", &ok);
+    if (ok && box) g.humans = *(int *)((char *)box + 0x10);
+    void **items = NULL; int n = 0;
+    if (sClients && rkListItems(*(void **)((char *)gd + sClients), &items, &n)) {
+        int others = 0, notAI = 0, mine = 0;
+        for (int i = 0; i < n; i++) {
+            if (!items[i]) continue;
+            NSString *cid = rkClientID(items[i]);
+            if (!cid.length) { notAI++; continue; }             // unread id: not provably AI
+            if ([cid isEqualToString:gMyID]) { mine++; continue; }
+            others++;
+            if (![cid hasPrefix:@"AI_"]) notAI++;
+        }
+        if (mine == 1) { g.clients = others + 1; g.othersNotAI = notAI; }
+    }
+    // CompetitionListing: empty string / null object / zero means "no competition".
+    static size_t sComp = 0; static int sCompCode = -2;
+    if (sCompCode == -2) {
+        sCompCode = -1;
+        if (!rkFieldInfo(f_object_get_class(me), "CompetitionListing", &sComp, &sCompCode)) sCompCode = -1;
+        RKLOG(@"[gate] CompetitionListing@0x%zx type=0x%x", sComp, sCompCode);
+    }
+    if (sCompCode == RK_T_STRING) {
+        void *str = *(void **)((char *)me + sComp);
+        g.competition = !str ? 0 : !f_string_length ? -1 : f_string_length(str) == 0 ? 0 : 1;
+    } else if (sCompCode == RK_T_CLASS) {
+        g.competition = *(void **)((char *)me + sComp) ? 1 : 0;
+    } else if (sCompCode == RK_T_I4) {
+        g.competition = *(int *)((char *)me + sComp) ? 1 : 0;
+    }
+    g.offline = rkPhotonFlag("get_OfflineMode");
+    if (forRig) {
+        g.master = rkPhotonFlag("get_IsMasterClient");
+        void *mgd = NULL;
+        void *mc = rkMasterClient(&mgd);
+        size_t sOff = 0;
+        if (mc && rkFieldInfo(f_object_get_class(mc), "BaseGameSettingsRef", &sOff, NULL))
+            g.affectsScore = rkBoolMember(*(void **)((char *)mc + sOff), "SinglePlayerAffectsScore");
+        if (!mc) g.master = 0;                                // no master copy here
+    }
+    return g;
+}
+
+// Bot-match check, cached for a second. Logs each change of verdict.
+static int rkBotGate(BOOL forRig) {
+    static double sAt[2] = { -1e9, -1e9 };
+    static int sCode[2] = { RK_GATE_NODATA, RK_GATE_NODATA };
+    const int k = forRig ? 1 : 0;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - sAt[k] < 1.0) return sCode[k];
+    RKGateIn g = rkBotGateRead(forRig);
+    int code = rkGateDecide(&g, forRig);
+    if (code != sCode[k] || sAt[k] < 0)
+        RKLOG(@"[gate] %s: %@ (type=%d humans=%d clients=%d notAI=%d comp=%d offline=%d master=%d score=%d)",
+              forRig ? "rig" : "auto", [NSString stringWithUTF8String:rkGateWhy(code)], g.playersType, g.humans, g.clients,
+              g.othersNotAI, g.competition, g.offline, g.master, g.affectsScore);
+    sAt[k] = now; sCode[k] = code;
+    return code;
+}
+
+static NSString *rkGateMsg(int code) {
+    return [NSString stringWithFormat:@"봇전에서만 동작 — %@",
+            [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?"];
+}
+
 // ---- ending the turn ----
 // The end-of-turn buttons are not in the recon; what is known is the move type
 // enum BaseMovesData.MoveType { PlayerAction, ConfirmMove, UndoMove, PassMove, AI }
@@ -2505,20 +2862,26 @@ static BOOL rkFireTurnMove(const char *typeName, int fallback) {
 // A transparent view that draws highlight rings on the tiles to play
 // connecting each recommended set. Non-interactive (touches pass through).
 @interface RKDrawView : UIView
-@property (nonatomic, strong) NSArray *highlights;  // dicts {p:NSValue, color:UIColor}
+@property (nonatomic, strong) NSArray *highlights;  // dicts {p:NSValue}
+@property (nonatomic) CGFloat pitch;                 // rack tile spacing, 0 unknown
 @end
 @implementation RKDrawView
+// Rings sized from the rack's own tile spacing so neighbouring rings never touch
+// (they used to be a fixed 44x52 with a 4 pt line, which on a tight rack ran into
+// each other). A thin bright line over a dark halo reads on light tiles and the
+// dark table alike, and the lime green is not one of the tile colours.
 - (void)drawRect:(CGRect)r {
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-    for (NSDictionary *h in self.highlights) {
-        CGPoint p = [h[@"p"] CGPointValue];
-        UIColor *col = h[@"color"] ?: [UIColor whiteColor];
-        CGContextSetStrokeColorWithColor(ctx, col.CGColor);
-        CGContextSetLineWidth(ctx, 4);
-        CGContextSetShadowWithColor(ctx, CGSizeZero, 6, [UIColor blackColor].CGColor);
-        CGRect ring = CGRectMake(p.x-22, p.y-26, 44, 52);
-        UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:ring cornerRadius:8];
-        [bp setLineWidth:4]; [col setStroke]; [bp stroke];
+    CGFloat w = self.pitch > 0 ? self.pitch - 6 : 36;
+    w = MAX(20, MIN(w, 48));
+    CGFloat h = w * 1.3, rad = MIN(6, w * 0.18);
+    UIColor *halo = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+    UIColor *line = [UIColor colorWithRed:0.30 green:0.95 blue:0.35 alpha:1.0];
+    for (NSDictionary *hl in self.highlights) {
+        CGPoint p = [hl[@"p"] CGPointValue];
+        CGRect ring = CGRectMake(p.x - w / 2, p.y - h / 2, w, h);
+        UIBezierPath *bp = [UIBezierPath bezierPathWithRoundedRect:ring cornerRadius:rad];
+        [halo setStroke]; [bp setLineWidth:4.0]; [bp stroke];
+        [line setStroke]; [bp setLineWidth:2.0]; [bp stroke];
     }
 }
 @end
@@ -2552,6 +2915,7 @@ static int gTurnLastMine = -2;       // last rkMyTurn value (for logging/toasts)
 static int gTurnEndKind = 0;         // 1 confirm, 2 draw: what ended (or is ending) the turn
 static int gTurnRackAtEnd = -1;      // my rack size when that move went out (-1 unknown)
 static const NSTimeInterval kTurnPoll = 0.5;
+static double gTurnStartedAt = 0;    // when AUTO was switched on
 static const NSTimeInterval kTurnEndTimeout = 4.0;
 
 // Seconds per placed tile — hold the AUTO button to change it.
@@ -2594,225 +2958,186 @@ static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
     return YES;
 }
 
-// Pre-computed perfect hand (14 tiles, all valid runs, 101 points):
-//   Color 0: 1,2,3       Color 1: 4,5,6
-//   Color 2: 7,8,9,10    Color 3: 10,11,12,13
-typedef struct { int color; int num0; } RKRigTile;
-static const RKRigTile kRigHand[14] = {
-    {0,0},{0,1},{0,2},
-    {1,3},{1,4},{1,5},
-    {2,6},{2,7},{2,8},{2,9},
-    {3,9},{3,10},{3,11},{3,12},
-};
+// Why the rig did not work. The first version wrote new colours/numbers into the
+// Card objects the 3D view shows. Those are copies: the game's own state is the
+// master copy (BaseMasterClient._gameData), where a card is its CardID and its
+// value follows from the ID (CardValFromID); updates carry IDs only. The next
+// update from the master (any move, a draw, the turn passing) rebuilt the view
+// with the real values, and AUTO's moves, planned on the fake values, were
+// checked by card ID against the real ones and refused or reduced to attaching.
+// Taking over as Photon master and forcing CurrentSeat only touched copies too,
+// and in an online room would have affected other players, so both are gone.
+//
+// Now, in a bot match only (rkBotGate(YES): offline, me against the AI, this
+// device holding the master copy, a match that does not count toward scores),
+// before anyone has played: the plan (rkRigPlan) picks 14 tiles from my rack and
+// the draw stack; for each rack card that is not in the plan, that card and a
+// stack card holding a missing plan tile exchange identities (CardID and value),
+// in the master copy, with CardsByCardIDs (and Cards[], when it is indexed by ID)
+// kept in step. Nothing moves between lists, so the stack and every hand keep
+// their sizes. The master copy is then published the game's own way
+// (MultiplayerMasterRef.UpdateGameDataInRoom), which offline goes nowhere but this
+// device's own view. If any step fails, the swaps done so far are undone.
+static double gRigSyncUntil = 0;     // AUTO waits for the view until then
+static int gRigIDs[14], gRigNIDs = 0; // my rack's card IDs after the rig
+static double gRigLastTry = -1e9;
+static NSString *gRigNote = nil;     // last outcome, for the toast
 
-// Try to become MasterClient so our rigged card data is authoritative.
-// PhotonNetwork.SetMasterClient(PhotonNetwork.LocalPlayer).
-// In PUN2 any client may call it; the Photon server decides.
-static BOOL rkBecomeMaster(void) {
-    if (!gAsmImg || !f_class_from_name || !f_class_get_method_from_name || !f_runtime_invoke) return NO;
-    static void *sNet = NULL, *sGetLocal = NULL, *sSetMC = NULL, *sIsMC = NULL;
-    if (!sNet) {
-        // PhotonNetwork lives in Photon.Pun namespace (PUN2) or just "" — try both
-        sNet = f_class_from_name(gAsmImg, "Photon.Pun", "PhotonNetwork");
-        if (!sNet) sNet = f_class_from_name(gAsmImg, "", "PhotonNetwork");
-        if (!sNet) {
-            // Scan all images
-            void *dom = f_domain_get(); if (!dom) return NO;
-            size_t n = 0; void **as = f_domain_get_assemblies(dom, &n);
-            for (size_t i = 0; i < n && !sNet; i++) {
-                const void *im = f_assembly_get_image(as[i]);
-                if (!im) continue;
-                sNet = f_class_from_name(im, "Photon.Pun", "PhotonNetwork");
-                if (!sNet) sNet = f_class_from_name(im, "", "PhotonNetwork");
-            }
-        }
-        if (!sNet) { RKLOG(@"[rig] PhotonNetwork class not found"); return NO; }
+static void *rkMethodN(void *obj, const char *name, int argc) {
+    for (void *k = obj ? f_object_get_class(obj) : NULL; k; k = rkParent(k)) {
+        void *m = f_class_get_method_from_name(k, name, argc);
+        if (m) return m;
     }
-    if (!sGetLocal) sGetLocal = f_class_get_method_from_name(sNet, "get_LocalPlayer", 0);
-    if (!sSetMC)    sSetMC    = f_class_get_method_from_name(sNet, "SetMasterClient", 1);
-    if (!sIsMC)     sIsMC     = f_class_get_method_from_name(sNet, "get_IsMasterClient", 0);
-    if (!sIsMC || !sGetLocal) { RKLOG(@"[rig] missing PhotonNetwork methods"); return NO; }
-
-    // Already master?
-    void *exc = NULL;
-    void *mcBox = f_runtime_invoke(sIsMC, NULL, NULL, &exc);
-    if (mcBox && *(bool *)((char *)mcBox + 0x10)) return YES;
-
-    if (!sSetMC) { RKLOG(@"[rig] SetMasterClient not found"); return NO; }
-    void *local = f_runtime_invoke(sGetLocal, NULL, NULL, &exc);
-    if (!local) { RKLOG(@"[rig] LocalPlayer is null"); return NO; }
-    void *args[1] = { local };
-    f_runtime_invoke(sSetMC, NULL, args, &exc);
-    if (exc) { RKLOG(@"[rig] SetMasterClient threw"); return NO; }
-    // Re-check
-    mcBox = f_runtime_invoke(sIsMC, NULL, NULL, &exc);
-    BOOL ok = mcBox && *(bool *)((char *)mcBox + 0x10);
-    RKLOG(@"[rig] SetMasterClient -> %s", ok ? "YES" : "pending (server decides)");
-    return ok;
+    return NULL;
 }
 
-// Force my turn by writing CurrentSeat on BaseGameData to my seat index.
-// The seat is the int field inside the client object returned by ClientBySeat/Index.
-static void rkForceMyTurn(void) {
-    void *gd = rkGameData();
-    if (!gd || !f_class_get_fields || !f_field_get_name || !f_field_get_offset) return;
-
-    // Find CurrentSeat and TurnOrder offsets on BaseGameData
-    static size_t sSeatOff = 0, sOrderOff = 0;
-    static BOOL sResolved = NO;
-    if (!sResolved) {
-        void *cls = f_class_from_name(gAsmImg, "", "BaseGameData");
-        if (!cls) return;
-        const RKFieldSpec fs[] = {
-            {"CurrentSeat", &sSeatOff}, {"TurnOrder", &sOrderOff}, {NULL, NULL}
-        };
-        rkResolveFields(cls, fs);
-        sResolved = YES;
-        RKLOG(@"[rig] CurrentSeat@0x%zx TurnOrder@0x%zx", sSeatOff, sOrderOff);
-    }
-    if (!sSeatOff) return;
-
-    // Find my seat: get my client, read its Seat field
-    void *myClient = rkMyClient();
-    if (!myClient) { RKLOG(@"[rig] can't find my client for seat"); return; }
-    // Seat field on the client (defined on BaseGameClient, parent of RmkbGameClient)
-    static size_t sClientSeat = 0; static BOOL sClientResolved = NO;
-    if (!sClientResolved) {
-        const RKFieldSpec cfs[] = { {"Seat", &sClientSeat}, {NULL, NULL} };
-        for (void *k = f_object_get_class(myClient); k && !sClientSeat; k = rkParent(k))
-            rkResolveFields(k, cfs);
-        sClientResolved = YES;
-        RKLOG(@"[rig] client Seat@0x%zx", sClientSeat);
-    }
-    int mySeat = sClientSeat ? *(int *)((char *)myClient + sClientSeat) : 0;
-
-    int curSeat = *(int *)((char *)gd + sSeatOff);
-    if (curSeat == mySeat) { RKLOG(@"[rig] already my turn (seat %d)", mySeat); return; }
-    *(int *)((char *)gd + sSeatOff) = mySeat;
-    RKLOG(@"[rig] forced CurrentSeat %d -> %d (my seat)", curSeat, mySeat);
+static BOOL rkDictSet(void *dict, int key, void *val) {
+    void *m = rkMethodN(dict, "set_Item", 2);
+    if (!m) return NO;
+    void *args[2] = { &key, val }; void *exc = NULL;
+    f_runtime_invoke(m, dict, args, &exc);
+    return exc == NULL;
 }
 
-static void rkRigMyHand(void) {
-    if (!ensureImages() || !OFF.resolved || !OFF.cvResolved) return;
-    if (!gView) gView = rkFindObject(gAsmImg, "", "RmkbGameView3D");
-    if (!gView) return;
-    void *arr = *(void**)((char*)gView + OFF.gv_Tiles);
-    size_t cnt = (arr && f_array_length) ? f_array_length(arr) : 0;
-    if (!arr || cnt == 0) return;
-    void **elems = (void**)((char*)arr + 0x20);
+static void rkCardSwapIdentity(void *a, void *b) {
+    int ia = *(int *)((char *)a + OFF.card_CardID), ib = *(int *)((char *)b + OFF.card_CardID);
+    int ca = 0, na = 0, cb = 0, nb = 0; bool ja = false, jb = false;
+    rkReadCardValue(a, &ca, &na, &ja);
+    rkReadCardValue(b, &cb, &nb, &jb);
+    *(int *)((char *)a + OFF.card_CardID) = ib;
+    *(int *)((char *)b + OFF.card_CardID) = ia;
+    rkWriteCardValue(a, cb, nb, jb);
+    rkWriteCardValue(b, ca, na, ja);
+}
 
-    if (!gMyID) { RKLOG(@"[rig] no myID yet"); return; }
-    rkBecomeMaster();
-    rkForceMyTurn();
+// One attempt. Returns YES when my rack is (now) the planned hand.
+static BOOL rkRigMaster(void) {
+    gRigNote = nil;
+    if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) {
+        gRigNote = @"타일 정보를 아직 못 읽음"; return NO;
+    }
+    int gate = rkBotGate(YES);
+    if (gate != RK_GATE_OK) { gRigNote = rkGateMsg(gate); return NO; }
+    void *mgd = NULL;
+    void *mc = rkMasterClient(&mgd);
+    if (!mc || !mgd) { gRigNote = @"게임 기준 데이터를 못 찾음"; return NO; }
 
-    NSMutableArray *myCards = [NSMutableArray array];
-    for (size_t i = 0; i < cnt; i++) {
-        void *tc = elems[i]; if (!tc) continue;
-        void *card = *(void**)((char*)tc + OFF.tc_CardData); if (!card) continue;
-        int loc = *(int*)((char*)card + OFF.card_Location);
-        if (loc != 1) continue;
-        void *owner = *(void**)((char*)card + OFF.card_OwnerPlayerID);
-        NSString *os = owner ? decodeString(owner) : @"";
-        if ([os isEqualToString:gMyID]) [myCards addObject:[NSValue valueWithPointer:card]];
+    static size_t oByID = 0, oBoard = 0, oStack = 0, oByPlayer = 0, oCards = 0, oMM = 0;
+    static BOOL sRes = NO;
+    if (!sRes) {
+        sRes = YES;
+        void *cls = f_object_get_class(mgd);
+        rkFieldInfo(cls, "CardsByCardIDs", &oByID, NULL);
+        rkFieldInfo(cls, "BoardCards", &oBoard, NULL);
+        rkFieldInfo(cls, "StackCards", &oStack, NULL);
+        rkFieldInfo(cls, "CardsByPlayerID", &oByPlayer, NULL);
+        rkFieldInfo(cls, "Cards", &oCards, NULL);
+        rkFieldInfo(f_object_get_class(mc), "MultiplayerMasterRef", &oMM, NULL);
+        RKLOG(@"[rig] ByID@0x%zx Board@0x%zx Stack@0x%zx ByPlayer@0x%zx Cards@0x%zx MM@0x%zx",
+              oByID, oBoard, oStack, oByPlayer, oCards, oMM);
+    }
+    if (!oByID || !oBoard || !oStack || !oByPlayer || !oMM) { gRigNote = @"게임 데이터 구조가 다름"; return NO; }
+    void **board = NULL, **stack = NULL, **rack = NULL; int nBoard = 0, nStack = 0, nRack = 0;
+    if (!rkListItems(*(void **)((char *)mgd + oBoard), &board, &nBoard) ||
+        !rkListItems(*(void **)((char *)mgd + oStack), &stack, &nStack)) {
+        gRigNote = @"보드/더미를 못 읽음"; return NO;
+    }
+    if (nBoard != 0) { gRigNote = @"이미 진행 중인 판 — 다음 판 시작 때 적용"; return NO; }
+    void *myKey = f_string_new ? f_string_new(gMyID.UTF8String) : NULL;
+    void *myList = myKey ? rkInvoke1(*(void **)((char *)mgd + oByPlayer), "get_Item", myKey) : NULL;
+    if (!rkListItems(myList, &rack, &nRack) || nRack != 14 || nStack < 1 || nStack > 256) {
+        gRigNote = @"내 손패 14장을 못 읽음"; return NO;
     }
 
-    if ((int)myCards.count < 14) {
-        RKLOG(@"[rig] only %d rack cards, need 14", (int)myCards.count);
-        return;
+    int rk[14][3], st[256][3], avail[NCOL][NNUM + 1];
+    memset(avail, 0, sizeof avail);
+    for (int i = 0; i < nRack; i++) {
+        int c = 0, n0 = 0; bool j = false;
+        if (!rack[i] || !rkReadCardValue(rack[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return NO; }
+        rk[i][0] = c; rk[i][1] = n0 + 1; rk[i][2] = j;
+        if (!j && c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) avail[c][n0 + 1]++;
     }
-
-    int wrote = 0;
-    for (int i = 0; i < 14 && i < (int)myCards.count; i++) {
-        void *card = [myCards[i] pointerValue];
-        if (rkWriteCardValue(card, kRigHand[i].color, kRigHand[i].num0, false))
-            wrote++;
+    for (int i = 0; i < nStack; i++) {
+        int c = 0, n0 = 0; bool j = false;
+        if (!stack[i] || !rkReadCardValue(stack[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return NO; }
+        st[i][0] = c; st[i][1] = n0 + 1; st[i][2] = j;
+        if (!j && c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) avail[c][n0 + 1]++;
     }
-    gRigApplied = YES;
-    RKLOG(@"[rig] rewrote %d/14 rack cards to perfect hand", wrote);
+    int plan[14][2];
+    int pts = rkRigPlan(avail, plan);
+    int keep[14], give[14], take[14];
+    int nSwap = pts ? rkRigMatch((const int (*)[3])rk, nRack, (const int (*)[3])st, nStack,
+                                 (const int (*)[2])plan, keep, give, take) : -1;
+    if (nSwap < 0) { gRigNote = @"만들 수 있는 손패 조합이 없음"; return NO; }
 
-    // Rebuild tile visuals so the screen shows the rigged values.
-    // Strategy: enumerate methods at runtime (no param-count guessing), then:
-    //   1. Try TileContainer.UpdateCardData per rigged tile (safest)
-    //   2. Try PrepareTileObjects on the view (batch refresh)
-    static void *sUpdateCard = NULL; static int sUpdateCardN = -1;
-    static void *sPrep = NULL; static int sPrepN = -1;
-    static BOOL sVisualResolved = NO;
-    if (!sVisualResolved && f_class_get_methods && f_method_get_name &&
-        f_method_get_param_count && f_runtime_invoke) {
-        void *tcCls = f_class_from_name(gAsmImg, "", "TileContainer");
-        if (tcCls) {
-            void *iter = NULL; const void *m;
-            while ((m = f_class_get_methods(tcCls, &iter))) {
-                const char *mn = f_method_get_name(m);
-                if (mn && strcmp(mn, "UpdateCardData") == 0) {
-                    sUpdateCard = (void *)m;
-                    sUpdateCardN = (int)f_method_get_param_count(m);
-                }
-            }
+    void *byID = *(void **)((char *)mgd + oByID);
+    void **cardsArr = NULL; int nCards = 0;
+    if (oCards) rkListItems(*(void **)((char *)mgd + oCards), &cardsArr, &nCards);
+    int done = 0; BOOL ok = YES;
+    for (; done < nSwap && ok; done++) {
+        void *a = rack[give[done]], *b = stack[take[done]];
+        int ia = *(int *)((char *)a + OFF.card_CardID), ib = *(int *)((char *)b + OFF.card_CardID);
+        rkCardSwapIdentity(a, b);
+        ok = rkDictSet(byID, ib, a) && rkDictSet(byID, ia, b);
+        if (ok && cardsArr && ia >= 0 && ib >= 0 && ia < nCards && ib < nCards &&
+            cardsArr[ia] == a && cardsArr[ib] == b) {
+            cardsArr[ia] = b; cardsArr[ib] = a;                // Cards[] indexed by ID
         }
-        void *vcls = f_class_from_name(gAsmImg, "", "RmkbGameView3D");
-        if (vcls) {
-            void *iter = NULL; const void *m;
-            while ((m = f_class_get_methods(vcls, &iter))) {
-                const char *mn = f_method_get_name(m);
-                if (!mn) continue;
-                unsigned pc = f_method_get_param_count(m);
-                if (strcmp(mn, "PrepareTileObjects") == 0) {
-                    RKLOG(@"[rig] found PrepareTileObjects/%u", pc);
-                    if (!sPrep || (int)pc < sPrepN) { sPrep = (void *)m; sPrepN = (int)pc; }
-                }
-                if (strcmp(mn, "PrepareTileObject") == 0)
-                    RKLOG(@"[rig] found PrepareTileObject/%u", pc);
-            }
-        }
-        sVisualResolved = YES;
-        RKLOG(@"[rig] visual: UpdateCardData/%d PrepareTileObjects/%d",
-              sUpdateCardN, sPrepN);
     }
+    void *mm = *(void **)((char *)mc + oMM);
+    if (ok && nSwap > 0) {
+        ok = mm && rkMethodN(mm, "UpdateGameDataInRoom", 1);
+        if (ok) {
+            void *args[1] = { mgd }; void *exc = NULL;
+            f_runtime_invoke(rkMethodN(mm, "UpdateGameDataInRoom", 1), mm, args, &exc);
+            ok = exc == NULL;
+        }
+    }
+    if (!ok) {
+        // undo in reverse: identities, dictionary, Cards[]
+        for (int k = done - 1; k >= 0; k--) {
+            void *a = rack[give[k]], *b = stack[take[k]];
+            rkCardSwapIdentity(a, b);
+            int ia = *(int *)((char *)a + OFF.card_CardID), ib = *(int *)((char *)b + OFF.card_CardID);
+            rkDictSet(byID, ia, a); rkDictSet(byID, ib, b);
+            if (cardsArr && ia >= 0 && ib >= 0 && ia < nCards && ib < nCards &&
+                cardsArr[ia] == b && cardsArr[ib] == a) { cardsArr[ia] = a; cardsArr[ib] = b; }
+        }
+        RKLOG(@"[rig] failed after %d/%d swaps, undone", done, nSwap);
+        gRigNote = @"적용 중 실패 — 원래대로 되돌림";
+        return NO;
+    }
+    gRigNIDs = 0;
+    for (int i = 0; i < nRack && i < 14; i++) gRigIDs[gRigNIDs++] = *(int *)((char *)rack[i] + OFF.card_CardID);
+    gRigSyncUntil = CFAbsoluteTimeGetCurrent() + 8.0;
+    RKLOG(@"[rig] planned hand %d points, %d swaps with the stack, published", pts, nSwap);
+    gRigNote = [NSString stringWithFormat:@"🃏 덱 조작 완료 (%d점, %d장 교체)", pts, nSwap];
+    return YES;
+}
 
-    // Per-tile visual refresh via TileContainer.UpdateCardData
-    if (sUpdateCard && f_runtime_invoke) {
-        int refreshed = 0;
-        for (size_t i = 0; i < cnt; i++) {
-            void *tc = elems[i]; if (!tc) continue;
-            void *card = *(void**)((char*)tc + OFF.tc_CardData); if (!card) continue;
-            int loc = *(int*)((char*)card + OFF.card_Location);
-            if (loc != 1) continue;
-            void *owner = *(void**)((char*)card + OFF.card_OwnerPlayerID);
-            NSString *os = owner ? decodeString(owner) : @"";
-            if (![os isEqualToString:gMyID]) continue;
-            void *exc = NULL;
-            if (sUpdateCardN == 0) {
-                f_runtime_invoke(sUpdateCard, tc, NULL, &exc);
-            } else if (sUpdateCardN == 1) {
-                void *a[1] = { card };
-                f_runtime_invoke(sUpdateCard, tc, a, &exc);
-            }
-            if (!exc) refreshed++; else break;
-        }
-        RKLOG(@"[rig] UpdateCardData: %d tiles refreshed", refreshed);
-    }
+// Try the rig at the start of a bot match (at most every 2 s until it works or
+// the match is under way).
+static void rkRigMaybe(void) {
+    if (!gRigDeck || gRigApplied) return;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - gRigLastTry < 2.0) return;
+    gRigLastTry = now;
+    if (rkRigMaster()) gRigApplied = YES;
+    else RKLOG(@"[rig] not applied: %@", gRigNote ?: @"?");
+}
 
-    // Batch visual refresh via PrepareTileObjects (fallback)
-    if (sPrep && f_runtime_invoke) {
-        void *exc = NULL;
-        if (sPrepN == 0) {
-            f_runtime_invoke(sPrep, gView, NULL, &exc);
-        } else {
-            void *gd = rkGameData();
-            if (sPrepN == 1) {
-                void *a[1] = { gd };
-                f_runtime_invoke(sPrep, gView, a, &exc);
-            } else if (sPrepN == 2) {
-                void *a[2] = { gd, NULL };
-                f_runtime_invoke(sPrep, gView, a, &exc);
-            } else {
-                void *a[4] = { gd, NULL, NULL, NULL };
-                f_runtime_invoke(sPrep, gView, a, &exc);
-            }
-        }
-        RKLOG(@"[rig] PrepareTileObjects/%d -> %s", sPrepN, exc ? "exception" : "ok");
+// 1: the view shows my rigged rack, 0: not yet, -1: no rig waiting.
+static int rkRigViewSynced(NSArray *tiles) {
+    if (!gRigApplied || !gRigNIDs) return -1;
+    int n = 0, hit = 0;
+    for (NSDictionary *t in tiles) {
+        if ([t[@"loc"] intValue] != 1 || ![t[@"mine"] boolValue]) continue;
+        n++;
+        int id = [t[@"id"] intValue];
+        for (int i = 0; i < gRigNIDs; i++) if (gRigIDs[i] == id) { hit++; break; }
     }
+    if (n == gRigNIDs && hit == n) { gRigNIDs = 0; return 1; }   // synced once: stop checking
+    return 0;
 }
 
 static void rkLoadAutoTick(void) {
@@ -2839,6 +3164,66 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     return b;
 }
 
+// Where each of my rack tiles was on screen at the last refresh, by card ID.
+// A tile that moved more than a few points since then is still animating.
+static NSMutableDictionary<NSNumber *, NSValue *> *gTilePrev = nil;
+static BOOL rkStillTile(int cardID, CGPoint p) {
+    NSValue *v = gTilePrev[@(cardID)];
+    if (!v) return NO;                                    // first sighting: wait one refresh
+    CGPoint q = v.CGPointValue;
+    return fabs(q.x - p.x) <= 3 && fabs(q.y - p.y) <= 3;
+}
+static void rkStillCommit(NSArray *tiles) {
+    NSMutableDictionary *m = [NSMutableDictionary dictionary];
+    for (NSDictionary *t in tiles)
+        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue]) m[t[@"id"]] = t[@"p"];
+    gTilePrev = m;
+}
+
+// TileContainer.TileObject is active in the scene (a pooled or hidden tile is not).
+// Unknown counts as shown, so the overlay works where this cannot be read.
+static BOOL rkTileShown(void *tc) {
+    static size_t sOff = 0; static void *sActive = NULL; static BOOL sTried = NO;
+    if (!sTried) {
+        sTried = YES;
+        void *tcC = f_class_from_name(gAsmImg, "", "TileContainer");
+        void *goC = f_class_from_name(gCoreImg, "UnityEngine", "GameObject");
+        if (tcC && goC && rkFieldInfo(tcC, "TileObject", &sOff, NULL))
+            sActive = f_class_get_method_from_name(goC, "get_activeInHierarchy", 0);
+        if (!sActive) sOff = 0;
+    }
+    if (!tc || !sOff) return YES;
+    void *go = *(void **)((char *)tc + sOff);
+    if (!go) return NO;
+    void *exc = NULL;
+    void *box = f_runtime_invoke(sActive, go, NULL, &exc);
+    if (exc || !box) return YES;
+    return *(bool *)((char *)box + 0x10) ? YES : NO;
+}
+
+// Typical distance between neighbouring tiles in my rack, in points (0 unknown):
+// the median gap to the nearest tile on the same row.
+static CGFloat rkRackPitch(NSArray *tiles) {
+    NSMutableArray<NSValue *> *pts = [NSMutableArray array];
+    for (NSDictionary *t in tiles)
+        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue] && [t[@"up"] boolValue]) [pts addObject:t[@"p"]];
+    NSMutableArray<NSNumber *> *gaps = [NSMutableArray array];
+    for (NSValue *a in pts) {
+        CGPoint p = a.CGPointValue; CGFloat best = 1e9;
+        for (NSValue *b in pts) {
+            if (a == b) continue;
+            CGPoint q = b.CGPointValue;
+            if (fabs(q.y - p.y) > 12) continue;
+            CGFloat d = fabs(q.x - p.x);
+            if (d > 2 && d < best) best = d;
+        }
+        if (best < 1e9) [gaps addObject:@(best)];
+    }
+    if (gaps.count < 3) return 0;
+    [gaps sortUsingSelector:@selector(compare:)];
+    return gaps[gaps.count / 2].doubleValue;
+}
+
 @implementation RKOverlay
 + (void)toast:(NSString *)msg {
     gToast.text = msg; gToast.hidden = NO;
@@ -2854,7 +3239,15 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     CGFloat H = gWin.bounds.size.height;
     CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
     NSArray *tiles = rkGatherTiles(H, scale);
-    if (!tiles.count) { [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"]; return; }
+    if (!tiles.count) {
+        gDraw.highlights = @[]; [gDraw setNeedsDisplay];
+        [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"]; return;
+    }
+    int gate = rkBotGate(NO);
+    if (gate != RK_GATE_OK) {
+        gDraw.highlights = @[]; [gDraw setNeedsDisplay];
+        [self toast:rkGateMsg(gate)]; return;
+    }
     // A bad read or an infeasible board rings nothing and says which it was: both
     // used to fall through to "nothing to play", which is not what is going on.
     RKResult *res = &gBridgeRes;
@@ -2877,10 +3270,29 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     int nRack = rack ? rkRackPool(rec, nRec, rack) : 0;
     static int pick[RK_MAX_PLACE];
     int nPick = rkPickPlace(res, rack, nRack, pick, RK_MAX_PLACE);
+    // Rings went to odd places: a tile can sit in my rack in the model (Card) while
+    // its 3D object is still flying there, is hidden, or is face down mid-deal, and
+    // then its position is somewhere else on screen. Ring only a tile that the view
+    // also has in my rack, face up, on screen, visible, and standing still since the
+    // last refresh (rkStillTile).
+    CGRect bounds = CGRectInset(gWin.bounds, -4, -4);
     NSMutableArray *hi = [NSMutableArray arrayWithCapacity:(NSUInteger)nPick];
-    UIColor *cyan = [UIColor cyanColor];
-    for (int k = 0; k < nPick; k++)
-        [hi addObject:@{ @"p": tiles[(NSUInteger)rack[pick[k]].src][@"p"], @"color": cyan }];
+    for (int k = 0; k < nPick; k++) {
+        NSDictionary *t = tiles[(NSUInteger)rack[pick[k]].src];
+        if ([t[@"cloc"] intValue] != 1 || ![t[@"up"] boolValue]) continue;
+        CGPoint p = [t[@"p"] CGPointValue];
+        if (!CGRectContainsPoint(bounds, p)) continue;
+        if (!rkTileShown((void *)(uintptr_t)[t[@"tc"] unsignedLongLongValue])) continue;
+        if (!rkStillTile([t[@"id"] intValue], p)) continue;
+        BOOL dup = NO;
+        for (NSDictionary *h in hi) {
+            CGPoint q = [h[@"p"] CGPointValue];
+            if (fabs(q.x - p.x) < 4 && fabs(q.y - p.y) < 4) { dup = YES; break; }
+        }
+        if (!dup) [hi addObject:@{ @"p": [NSValue valueWithCGPoint:p] }];
+    }
+    gDraw.pitch = rkRackPitch(tiles);
+    rkStillCommit(tiles);
 
     gDraw.highlights = hi; gDraw.hidden = NO; [gDraw setNeedsDisplay];
     [self toast:hi.count ? [NSString stringWithFormat:@"낼 수 있는 타일 %lu장", (unsigned long)hi.count]
@@ -3000,7 +3412,7 @@ static UIButton *rkMakeButton(NSString *title, UIColor *tint, CGRect frame,
     gRigBtn.backgroundColor = gRigDeck ? [[UIColor systemPurpleColor] colorWithAlphaComponent:0.95]
                                        : [[UIColor systemGrayColor] colorWithAlphaComponent:0.9];
     [gRigBtn setTitle:gRigDeck ? @"🃏 ON" : @"🃏 덱조작" forState:UIControlStateNormal];
-    [self toast:gRigDeck ? @"덱 조작 ON — AUTO 첫 턴에 적용" : @"덱 조작 OFF"];
+    [self toast:gRigDeck ? @"덱 조작 ON — 봇전 시작 때 AUTO가 적용 (온라인에서는 동작 안 함)" : @"덱 조작 OFF"];
 }
 
 + (void)styleAuto:(BOOL)on {
@@ -3048,6 +3460,7 @@ static int rkMyRackCount(NSArray *tiles) {
     if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
     ensureHooksMainThread();
     gTurnMode = YES;
+    gTurnStartedAt = CFAbsoluteTimeGetCurrent();
     memset(&gTurn, 0, sizeof(gTurn));
     gTurnLastMine = -2;
     [self styleAuto:YES];
@@ -3077,6 +3490,18 @@ static int rkMyRackCount(NSArray *tiles) {
         CGFloat H = gWin.bounds.size.height;
         CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
         tiles = rkGatherTiles(H, scale);     // also refreshes gMyID and gView
+    }
+    // Bot matches only: anything else (online, a human opponent, unread) stops AUTO.
+    // Allowed a few seconds after AUTO is switched on for the match data to appear.
+    int gate = rkBotGate(NO);
+    if (gate != RK_GATE_OK) {
+        if (gate != RK_GATE_NODATA || CFAbsoluteTimeGetCurrent() - gTurnStartedAt > 5.0)
+            [self stopTurnMode:rkGateMsg(gate)];
+        return;
+    }
+    if (gRigDeck && !gRigApplied && !gAutoTimer) {
+        rkRigMaybe();
+        if (gRigApplied) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
     }
     int mine = rkMyTurn();
     if (mine != gTurnLastMine) {
@@ -3133,17 +3558,15 @@ static int rkMyRackCount(NSArray *tiles) {
         rkTurnGiveUp(&gTurn);
         return;
     }
-    if (gRigDeck && !gRigApplied) {
-        rkRigMyHand();
-        if (gRigApplied) {
-            [self toast:@"🃏 덱 조작 완료 — 완벽 핸드"];
-            CGFloat H = gWin.bounds.size.height;
-            CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
-            tiles = rkGatherTiles(H, scale);
-            if (!tiles.count) { rkTurnGiveUp(&gTurn); return; }
-        } else {
-            [self toast:@"🃏 덱 조작 실패 — 정상 플레이"];
-        }
+    // Deck rig: wait (this decision is retried every second) until the view shows
+    // the rigged rack, so no move is planned on cards the master no longer has.
+    int synced = rkRigViewSynced(tiles);
+    if (synced == 0) {
+        if (CFAbsoluteTimeGetCurrent() < gRigSyncUntil) { [self toast:@"🃏 덱 조작 반영 대기 중"]; return; }
+        gRigNIDs = 0;
+        [self toast:@"🃏 화면이 갱신되지 않음 — 이번 차례는 직접 확인해 주세요"];
+        rkTurnGiveUp(&gTurn);
+        return;
     }
     // Before my first meld only my own tiles may form sets (no board access), so
     // solve the rack alone and require 30 points. Unknown counts as "before".
@@ -3157,34 +3580,34 @@ static int rkMyRackCount(NSArray *tiles) {
         solveTiles = rackOnly;
     }
     RKResult *res = &gBridgeRes;
-    // Before the first meld, find the rack floor whose solve reaches 30 points
-    // (see rkFirstMeldFloor) and solve that part of the rack.
-    int meldFloor = 1;
-    if (pending) {
-        int rk[NCOL][NNUM + 1]; int jr = 0;
-        memset(rk, 0, sizeof(rk));
-        for (NSDictionary *t in solveTiles) {
-            if ([t[@"j"] boolValue]) { jr++; continue; }
-            const int c = [t[@"c"] intValue], n = [t[@"n"] intValue];
-            if (c >= 0 && c < NCOL && n >= 1 && n <= NNUM) rk[c][n]++;
-        }
-        meldFloor = rkFirstMeldFloor(rk, jr, RK_MIN_FIRST_MELD, res);
-        if (meldFloor > 1) {
-            NSMutableArray *high = [NSMutableArray array];
-            for (NSDictionary *t in solveTiles)
-                if ([t[@"j"] boolValue] || [t[@"n"] intValue] >= meldFloor) [high addObject:t];
-            solveTiles = high;
-        }
-    }
     RKPickTile *rec = NULL; int nRec = 0;
     RKSolveStatus st = rkSolveGathered(solveTiles, YES, res, &rec, &nRec);
     if (st == RK_SOLVE_BADREAD) { [self toast:kRKBadReadMsg]; rkTurnGiveUp(&gTurn); return; }
-    if (st == RK_SOLVE_INFEASIBLE) {
+    if (st == RK_SOLVE_INFEASIBLE && !pending) {
         // Only possible with board tiles in the solve: the board itself does not
         // parse as valid sets (tiles left half-placed). Don't touch it.
         [self toast:@"AUTO: 보드를 유효한 세트로 해석 못함 — 이번 차례는 직접"];
         rkTurnGiveUp(&gTurn);
         return;
+    }
+    // Before the first meld: the fewest rack tiles that reach 30 points
+    // (rkFirstMeldPick), not everything the rack can form. One exception: when the
+    // whole rack goes down at once (30+ points), that ends the game, so it is played.
+    int meldTiles = 0;
+    BOOL goOut = pending && st == RK_SOLVE_OK && rkMyRackCount(tiles) > 0 &&
+                 rkRackTilesPlaced(res, 0) == rkMyRackCount(tiles) &&
+                 rkResultPoints(res) >= RK_MIN_FIRST_MELD;
+    if (goOut) meldTiles = rkMyRackCount(tiles);
+    if (pending && !goOut) {
+        int rk[NCOL][NNUM + 1]; int jr = 0;
+        memset(rk, 0, sizeof(rk));
+        for (int i = 0; i < nRec; i++) {
+            if (rec[i].loc != 1) continue;
+            if (rec[i].j) { jr++; continue; }
+            if (rec[i].c >= 0 && rec[i].c < NCOL && rec[i].n >= 1 && rec[i].n <= NNUM) rk[rec[i].c][rec[i].n]++;
+        }
+        meldTiles = rkFirstMeldPick(rk, jr, RK_MIN_FIRST_MELD, res);
+        st = RK_SOLVE_OK;
     }
     // Before the first meld: play a 30-point meld, whatever is left on the rack.
     // After it: play only when every tile on my rack goes down this turn.
@@ -3196,7 +3619,7 @@ static int rkMyRackCount(NSArray *tiles) {
     int placed = st == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : 0;
     int points = rkResultPoints(res);
     int choice = rkTurnChoice(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD);
-    RKLOG(@"[turn] decide: firstMeld=%d floor=%d placed=%d/%d points=%d -> %s", fm, meldFloor,
+    RKLOG(@"[turn] decide: firstMeld=%d meldTiles=%d placed=%d/%d points=%d -> %s", fm, meldTiles,
           placed, rackTotal, points,
           choice == RK_TURN_DRAW ? "draw" : pending ? "play (first meld)" : "play (all tiles)");
     if (choice == RK_TURN_DRAW) {

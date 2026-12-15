@@ -15,20 +15,36 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   rack tiles you can place (runs + groups + jokers, full table rearrangement).
   Validated against the [`rummikub-solver`](https://pypi.org/project/rummikub-solver/)
   reference on 900+ random states.
+- **Bot matches only** — AUTO, the hand overlay and the deck rig work only in a
+  match that is known to be you against the game's AI: single-player mode, one
+  human, every other player an `AI_` client, no competition listing, and Photon in
+  offline mode. Anything unread or different (online, a human opponent) keeps them
+  off and says why. The deck rig further needs this device to hold the game's
+  master copy and a match that does not count toward scores.
 - **Hand overlay** — a floating **👁 손패** toggle rings the tiles in your hand
   that can go out this turn, live, over a transparent pass-through window (the
   game stays playable underneath). It re-solves twice a second, so the rings
-  follow the hand and board as they change.
+  follow the hand and board as they change. A tile is ringed only when its 3D
+  object is in your rack, face up, visible, on screen and not moving, and the
+  ring size follows the rack's tile spacing.
 - **⚙︎ AUTO** — an on/off mode that plays each of **your** turns: when your turn
   starts it solves and plays the solution through the game's own move pipeline
   (including board-to-board rearrangement, re-reading the live board each tick),
-  then confirms the turn. Before your first meld it plays any initial meld of
-  30+ points made from your own tiles, even if tiles stay on your rack. After
+  then confirms the turn. Before your first meld it plays the initial meld of
+  30+ points that uses the **fewest** of your tiles (ties: fewer jokers, then more
+  points), unless your whole rack can go down at once, which wins. After
   that it plays only when **every tile on your rack** (jokers included) can go
   down this turn. Otherwise it draws a tile. It does nothing on other players' turns, or while it cannot tell whose
   turn it is. If a set could not be finished it does not confirm — the turn is
   left to you. Tap again to switch it off. **Hold** AUTO to set the pace,
   0.1–1.0 s per tile — it applies mid-run and is remembered.
+
+- **🃏 덱조작** (bot matches only) — at the start of a bot match, with AUTO on,
+  picks a 14-tile opening hand of four runs (4, 4, 3, 3 tiles, four colours, as
+  high as the available tiles allow) from your rack and the draw stack, and swaps
+  card identities with stack cards in the game's master copy, then publishes it the
+  game's own way. Opponents' tiles are never touched. It does not change whose turn
+  it is or who the master is.
 
 Both buttons are draggable — they float over a live board, so wherever they
 default to will sometimes be exactly where you need to reach.
@@ -42,6 +58,8 @@ default to will sometimes be exactly where you need to reach.
 | `solver/rksolve.c` | Standalone CLI build of the solver (`cc -O2 -o rksolve solver/rksolve.c`) for testing |
 | `tests/turn_core_test.c` | Host test for AUTO's turn logic (the `RK_TURN_CORE` region; run line in the file) |
 | `tests/auto_core_test.c` | Host test for AUTO's placement core (the `RK_AUTO_CORE` region; run line in the file) |
+| `tests/first_meld_test.c` | Host test for the fewest-tiles first meld (`rk_first_meld_min`), with a brute-force cross-check |
+| `tests/bot_core_test.c` | Host test for the bot-match gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |
 
 ## Build (Theos, rootless)
@@ -70,11 +88,14 @@ or **⚙︎ AUTO** to have it played — tap it again to stop.
 
 - Objective is *max tiles placed*. The 👁 overlay does not enforce the 30-point
   initial-meld rule, so before your first meld it may assume board access you don't
-  have yet; AUTO does (rack-only solve, 30 points). The solve maximises tiles,
-  so for the initial meld AUTO also retries with your low numbers left out until
-  it reaches 30; a 30-point meld found only by mixing low and high tiles another
-  way can still be missed (AUTO then draws). Going out uses every rack tile, so
-  the tile-maximising solve finds it whenever it exists.
+  have yet. AUTO does: before the first meld it solves your rack alone and plays
+  the fewest tiles that reach 30 (an exact search over every run and group, checked
+  against a brute force in `tests/first_meld_test.c`). Going out uses every rack
+  tile, so the tile-maximising solve finds it whenever it exists.
+- The deck rig used to rewrite only the values of the cards the 3D view shows.
+  The game's state lives in the master copy, where a card is its ID and its value
+  follows from the ID, so the next update rebuilt the view with the real values
+  and AUTO's moves were refused. The rig now changes the master copy instead.
 - AUTO's turn detection, first-meld flag and end-of-turn moves are found by name
   at runtime (see the turn glue in `Tweak.xm`).
 - AUTO occasionally needs a second tap to finish the last set.
