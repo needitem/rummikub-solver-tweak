@@ -2264,7 +2264,7 @@ static BOOL rkDerives(void *cls, const char *name) {
 }
 
 // IL2CPP type codes (Il2CppTypeEnum) the search looks at.
-enum { RK_T_BOOL = 0x02, RK_T_I4 = 0x08, RK_T_STRING = 0x0e, RK_T_CLASS = 0x12 };
+enum { RK_T_BOOL = 0x02, RK_T_I4 = 0x08, RK_T_STRING = 0x0e, RK_T_CLASS = 0x12, RK_T_SZARRAY = 0x1d };
 
 static int rkTypeCode(void *type) { return (type && f_type_get_type) ? f_type_get_type(type) : -1; }
 
@@ -2735,6 +2735,42 @@ static int rkSoloRoom(void) {
     return solo ? 1 : 0;
 }
 
+// BaseGameClient.CompetitionListing as read on a device: a one-dimensional array
+// (type 0x1d). It is serialized under CLIENT_COMPETITION_LISTING_STRING_KEY, so it
+// holds competition listing names. 0 when it is null, empty, or a string array
+// whose entries are all null or empty; 1 when a string entry is set; -1 when the
+// array holds anything else (not provably "no competition").
+static int rkCompetitionArray(void *arr) {
+    if (!arr) return 0;
+    if (!f_array_length || !f_object_get_class) return -1;
+    const size_t len = f_array_length(arr);
+    if (len == 0) return 0;
+    if (len > 64) return -1;
+    const char *cn = f_class_get_name(f_object_get_class(arr));
+    int verdict = -1;
+    if (cn && strcmp(cn, "String[]") == 0) {
+        verdict = 0;
+        void **items = (void **)((char *)arr + 0x20);
+        for (size_t i = 0; i < len; i++) {
+            void *e = items[i];
+            if (!e) continue;
+            if (!f_string_length) { verdict = -1; break; }
+            if (f_string_length(e) > 0) { verdict = 1; break; }
+        }
+    }
+    static int sLogged = 0;
+    if (sLogged < 4) {
+        sLogged++;
+        NSString *first = @"";
+        if (cn && strcmp(cn, "String[]") == 0) {
+            void *e0 = *(void **)((char *)arr + 0x20);
+            first = e0 ? (decodeString(e0) ?: @"?") : @"(null)";
+        }
+        RKLOG(@"[gate] CompetitionListing %s len=%zu first=%@ -> %d", cn ?: "?", len, first, verdict);
+    }
+    return verdict;
+}
+
 // The live RmkbMasterClient and its authoritative game data (BaseMasterClient._gameData).
 static void *rkMasterClient(void **gdOut) {
     *gdOut = NULL;
@@ -2814,6 +2850,8 @@ static RKGateIn rkBotGateRead(BOOL forRig) {
         g.competition = *(void **)((char *)me + sComp) ? 1 : 0;
     } else if (sCompCode == RK_T_I4) {
         g.competition = *(int *)((char *)me + sComp) ? 1 : 0;
+    } else if (sCompCode == RK_T_SZARRAY) {
+        g.competition = rkCompetitionArray(*(void **)((char *)me + sComp));
     }
     g.offline = rkPhotonFlag("get_OfflineMode");
     g.soloRoom = rkSoloRoom();
