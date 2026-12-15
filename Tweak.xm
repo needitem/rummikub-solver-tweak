@@ -3033,7 +3033,9 @@ static UILabel *gSpeedLabel = nil;
 // ================= Deck rig: rewrite my hand to a perfect 14-tile set =================
 static BOOL gRigDeck = NO;
 static NSString * const kRigKey = @"rk_rig";
-static UIButton *gRigBtn = nil;
+static UIButton *gRigBtn = nil;     // the deck-rig checkbox in AUTO's settings panel
+static UILabel *gRigNoteLabel = nil; // under it: whether the rig can apply here, and why not
+static NSTimer *gPanelTimer = nil;   // refreshes that line while the panel is open
 
 static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
     if (!card || !OFF.cvResolved) return NO;
@@ -3415,13 +3417,13 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gBtn setTitle:on ? @"👁 ON" : @"👁 손패" forState:UIControlStateNormal];
 }
 
-/* Hold AUTO to set how long each tile takes. */
+/* Hold AUTO for its settings: speed per tile, robot mode, deck rig. */
 + (void)holdAuto:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (gSpeedPanel) { [self hideSpeedPanel]; return; }
 
     UIView *root = gWin.rootViewController.view;
-    CGFloat w = 232, h = 124;
+    CGFloat w = 248, h = 186;
     CGRect b = root.bounds;
     CGFloat x = MIN(MAX(12, gAutoBtn.center.x - w / 2), b.size.width - w - 12);
     CGFloat y = MIN(gAutoBtn.frame.origin.y + gAutoBtn.frame.size.height + 8,
@@ -3457,8 +3459,30 @@ static CGFloat rkRackPitch(NSArray *tiles) {
         forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:gRobotBtn];
 
+    // Deck rig: a setting of AUTO now, not a floating button of its own. It can
+    // always be ticked (it applies when a bot match starts); the line under it says
+    // whether this match allows it and, if not, why.
+    gRigBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gRigBtn.frame = CGRectMake(12, 94, w - 24, 26);
+    gRigBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    gRigBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+    gRigBtn.layer.cornerRadius = 6;
+    gRigBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    gRigBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
+    [gRigBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [gRigBtn addTarget:self action:@selector(toggleRig)
+        forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:gRigBtn];
+
+    gRigNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 122, w - 32, 30)];
+    gRigNoteLabel.font = [UIFont systemFontOfSize:11];
+    gRigNoteLabel.numberOfLines = 2;
+    gRigNoteLabel.adjustsFontSizeToFitWidth = YES;
+    gRigNoteLabel.minimumScaleFactor = 0.8;
+    [p addSubview:gRigNoteLabel];
+
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(w - 74, 92, 62, 26);
+    close.frame = CGRectMake(w - 74, 154, 62, 26);
     [close setTitle:@"닫기" forState:UIControlStateNormal];
     [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     close.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -3471,6 +3495,10 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [root addSubview:p];
     gSpeedPanel = p;
     [self syncSpeedLabel];
+    [gPanelTimer invalidate];
+    gPanelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
+        [RKOverlay syncRigLine];
+    }];
 }
 
 + (void)speedChanged:(UISlider *)s {
@@ -3489,22 +3517,50 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gSpeedLabel.text = [NSString stringWithFormat:@"타일당 %.2f초", gAutoTick];
     [gRobotBtn setTitle:gRobotMode ? @"☑ 로봇 (세트 통째로)" : @"☐ 로봇 (세트 통째로)"
                forState:UIControlStateNormal];
+    [self syncRigLine];
+}
+
+// The deck-rig checkbox and the line under it. The checkbox looks dimmed while the
+// bot-match check says the rig cannot apply here; the check itself is unchanged.
++ (void)syncRigLine {
+    if (!gRigBtn) return;
+    [gRigBtn setTitle:gRigDeck ? @"☑ 덱조작 (봇전 시작 때)" : @"☐ 덱조작 (봇전 시작 때)"
+             forState:UIControlStateNormal];
+    const int code = rkBotGate(YES);
+    const BOOL ok = code == RK_GATE_OK;
+    gRigBtn.alpha = ok ? 1.0 : 0.55;
+    NSString *why = [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?";
+    if (ok) {
+        gRigNoteLabel.text = gRigApplied ? @"이번 판에 적용됨"
+                           : gRigDeck   ? @"이 판에서 적용 가능 (AUTO가 판 시작 때 적용)"
+                                        : @"이 판에서 사용 가능";
+        gRigNoteLabel.textColor = [UIColor systemGreenColor];
+    } else if (code == RK_GATE_NODATA) {
+        gRigNoteLabel.text = @"대전 중이 아님 — 봇전에서만 적용";
+        gRigNoteLabel.textColor = [UIColor lightGrayColor];
+    } else {
+        gRigNoteLabel.text = [NSString stringWithFormat:@"이 판에서는 안 됨: %@", why];
+        gRigNoteLabel.textColor = [UIColor systemOrangeColor];
+    }
 }
 
 + (void)hideSpeedPanel {
+    [gPanelTimer invalidate];
+    gPanelTimer = nil;
     [gSpeedPanel removeFromSuperview];
     gSpeedPanel = nil;
     gSpeedLabel = nil;
+    gRobotBtn = nil;
+    gRigBtn = nil;
+    gRigNoteLabel = nil;
 }
 
 + (void)toggleRig {
     gRigDeck = !gRigDeck;
     gRigApplied = NO;
     [[NSUserDefaults standardUserDefaults] setBool:gRigDeck forKey:kRigKey];
-    gRigBtn.backgroundColor = gRigDeck ? [[UIColor systemPurpleColor] colorWithAlphaComponent:0.95]
-                                       : [[UIColor systemGrayColor] colorWithAlphaComponent:0.9];
-    [gRigBtn setTitle:gRigDeck ? @"🃏 ON" : @"🃏 덱조작" forState:UIControlStateNormal];
-    [self toast:gRigDeck ? @"덱 조작 ON — 봇전 시작 때 AUTO가 적용 (온라인에서는 동작 안 함)" : @"덱 조작 OFF"];
+    [self syncRigLine];
+    [self toast:gRigDeck ? @"덱조작 켬 — 봇전 시작 때 AUTO가 적용" : @"덱조작 끔"];
 }
 
 + (void)styleAuto:(BOOL)on {
@@ -3556,7 +3612,8 @@ static int rkMyRackCount(NSArray *tiles) {
     memset(&gTurn, 0, sizeof(gTurn));
     gTurnLastMine = -2;
     [self styleAuto:YES];
-    [self toast:@"AUTO 켜짐 — 내 차례를 기다리는 중"];
+    [self toast:gRigDeck ? @"AUTO 켜짐 (덱조작 켬) — 내 차례를 기다리는 중"
+                         : @"AUTO 켜짐 — 내 차례를 기다리는 중 (길게 누르면 설정)"];
     [gTurnTimer invalidate];
     gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
         [RKOverlay turnTick];
@@ -4189,13 +4246,6 @@ static int rkMyRackCount(NSArray *tiles) {
     [root addSubview:ab];
     gAutoBtn = ab;
     rkLoadAutoTick();
-
-    UIButton *rigB = rkMakeButton(gRigDeck ? @"🃏 ON" : @"🃏 덱조작",
-                                  gRigDeck ? [UIColor systemPurpleColor] : [UIColor systemGrayColor],
-                                  CGRectMake(b.size.width - 92, 152, 78, 40),
-                                  self, @selector(toggleRig));
-    [root addSubview:rigB];
-    gRigBtn = rigB;
 
     // Full-screen transparent draw layer for AR highlights/lines (touch passes through).
     RKDrawView *dv = [[RKDrawView alloc] initWithFrame:b];

@@ -38,17 +38,21 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   that it plays only when **every tile on your rack** (jokers included) can go
   down this turn. Otherwise it draws a tile. It does nothing on other players' turns, or while it cannot tell whose
   turn it is. If a set could not be finished it does not confirm — the turn is
-  left to you. Tap again to switch it off. **Hold** AUTO to set the pace,
-  0.1–1.0 s per tile — it applies mid-run and is remembered.
+  left to you. Tap again to switch it off. **Hold** AUTO for its settings: the
+  pace (0.1–1.0 s per tile, applies mid-run), robot mode, and the deck rig, all
+  remembered.
 
-- **🃏 덱조작** (bot matches only) — at the start of a bot match, with AUTO on,
+- **덱조작** (a checkbox in AUTO's settings; bot matches only) — at the start of
+  a bot match, with AUTO on,
   picks a 14-tile opening hand of four runs (4, 4, 3, 3 tiles, four colours, as
   high as the available tiles allow) from your rack and the draw stack, and swaps
   card identities with stack cards in the game's master copy, then publishes it the
   game's own way. Opponents' tiles are never touched. It does not change whose turn
-  it is or who the master is.
+  it is or who the master is. The checkbox can be ticked any time; the line under
+  it says whether the current match allows the rig and, if not, why (it looks
+  dimmed while the bot-match check says no).
 
-Both buttons are draggable — they float over a live board, so wherever they
+The 👁 and AUTO buttons are draggable — they float over a live board, so wherever they
 default to will sometimes be exactly where you need to reach.
 
 ## Layout
