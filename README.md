@@ -15,15 +15,14 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   rack tiles you can place (runs + groups + jokers, full table rearrangement).
   Validated against the [`rummikub-solver`](https://pypi.org/project/rummikub-solver/)
   reference on 900+ random states.
-- **Bot matches only (deck rig and AI draw rig)** — the deck rig and the AI draw
-  rig work only in a match that is known to be you against the game's AI: single-player mode, one
+- **Bot matches only** — AUTO, the hand overlay and the deck rig work only in a
+  match that is known to be you against the game's AI: single-player mode, one
   human, every other player an `AI_` client, no competition listing, and either
   Photon in offline mode or a Photon room that has you as its only player and
   nobody can join (max players 1, or closed) — a practice game played while the
   phone is online runs in such a room. Anything unread or different (a room others
-  can join, a human opponent) keeps them off and says why. They further need this
-  device to hold the game's master copy and a match that does not count toward
-  scores. (AUTO and the hand overlay currently run in every match.)
+  can join, a human opponent) keeps them off and says why. The deck rig further needs this device to hold the game's
+  master copy and a match that does not count toward scores.
 - **Hand overlay** — a floating **👁 손패** toggle rings the tiles in your hand
   that can go out this turn, live, over a transparent pass-through window (the
   game stays playable underneath). It re-solves twice a second, so the rings
@@ -37,35 +36,32 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   30+ points that uses the **fewest** of your tiles (ties: fewer jokers, then more
   points), unless your whole rack can go down at once, which wins. After
   that it plays only when **every tile on your rack** (jokers included) can go
-  down this turn. Otherwise it draws a tile. In the game's **last round** (the
-  game's own final-round flag on your client, `RmkbGameClient.IsFinalRound`, or an
-  empty draw stack) it plays the most tiles it can place even when the rack does
-  not empty; before your first meld the 30-point rule still applies. It does nothing on other players' turns, or while it cannot tell whose
+  down this turn. Otherwise it draws a tile. It does nothing on other players' turns, or while it cannot tell whose
   turn it is. If a set could not be finished it does not confirm — the turn is
   left to you. Tap again to switch it off. **Hold** AUTO for its settings: the
-  pace (0.1–1.0 s per tile, applies mid-run), robot mode, the deck rig and the AI
-  draw rig, all remembered.
+  pace (0.1–1.0 s per tile, applies mid-run), robot mode, the deck rig, and
+  block + shed, all remembered.
 
-- **덱조작** (a checkbox in AUTO's settings; bot matches only) — on each of your
-  turns, with AUTO on: if your rack can already go out this turn it is left as it
-  is. Otherwise it is changed into a hand that goes out on its own, as runs of
-  your rack's size: it keeps as many of your current tiles as it can, adds up to
-  two jokers (only ones on your rack or still in the draw stack, never another
-  player's or one on the board), prefers numbers whose other copy no opponent
-  holds, and otherwise picks at random over 1–13. Before your first meld the hand
-  is worth 30+ points. Tiles come only from your rack and the draw stack: the
-  rig swaps card identities with stack cards in the game's master copy and
-  publishes it the game's own way. Opponents' tiles are never touched.
-- **AI 드로우 조작** (a checkbox in AUTO's settings; bot matches only) — while an AI
-  has the turn, the draw stack's end tile(s) are put to the tiles that help that
-  AI's rack least (no jokers), by reordering the stack in the master copy. The game
-  deals from one end of the list; which one is learnt from the first AI draw seen
-  (logged as `[draw] ... took the front|back tile`) and remembered; until then both
-  ends are set.
+- **덱조작** (a checkbox in AUTO's settings; bot matches only) — at the start of
+  a bot match, with AUTO on,
+  picks a 14-tile opening hand of four runs (4, 4, 3, 3 tiles, four colours, as
+  high as the available tiles allow) from your rack and the draw stack, and swaps
+  card identities with stack cards in the game's master copy, then publishes it the
+  game's own way. Opponents' tiles are never touched. It does not change whose turn
+  it is or who the master is. The checkbox can be ticked any time; the line under
+  it says whether the current match allows the rig and, if not, why (it looks
+  dimmed while the bot-match check says no).
 
-  Each checkbox can be ticked any time; the line under them says whether the
-  current match allows them and, if not, why (they look dimmed while the
-  bot-match check says no).
+- **막기+털기** (a checkbox in AUTO's settings, off by default; bot matches only) —
+  after your first meld, on a turn where AUTO would draw, it looks at the
+  opponents' racks: if one of them could go out on the board as you leave it, AUTO
+  plays the move that stops every opponent with the fewest of your tiles (block);
+  if nothing stops them, it puts down the move worth the most points so the loss
+  costs less (shed). Otherwise it draws as before. It never plays tiles to set up
+  an opponent's move. It runs only when the deck rig's strict bot-match check
+  passes (this device holds the master copy, you are the only person, every
+  opponent is the game's AI, the result does not count toward scores); anything
+  unread, including an opponent's first-meld state, leaves AUTO as it was.
 
 The 👁 and AUTO buttons are draggable — they float over a live board, so wherever they
 default to will sometimes be exactly where you need to reach.
@@ -81,6 +77,7 @@ default to will sometimes be exactly where you need to reach.
 | `tests/auto_core_test.c` | Host test for AUTO's placement core (the `RK_AUTO_CORE` region; run line in the file) |
 | `tests/first_meld_test.c` | Host test for the fewest-tiles first meld (`rk_first_meld_min`), with a brute-force cross-check |
 | `tests/bot_core_test.c` | Host test for the bot-match gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
+| `tests/defend_core_test.c` | Host test for AUTO's block + shed (`RK_DEFEND_CORE`; run line in the file) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |
 
 ## Build (Theos, rootless)

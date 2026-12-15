@@ -1794,17 +1794,6 @@ static int rkFirstMeldPick(const int rack[NCOL][NNUM + 1], int jokers, int minMe
     return n;
 }
 
-// The game's last round (no turns after this one): anything placed lowers the
-// points left on my rack, so play the most tiles the solver can place even when
-// the rack does not empty. The first-meld rule still holds (handled by
-// rkTurnChoice when firstMeldPending).
-static int rkTurnChoiceFinal(int rackPlaced, int rackTotal, int firstMeldPending, int meldPoints,
-                             int minMeld, int finalRound) {
-    if (finalRound && !firstMeldPending && rackTotal > 0 && rackPlaced > 0 && rackPlaced <= rackTotal)
-        return RK_TURN_PLAY;
-    return rkTurnChoice(rackPlaced, rackTotal, firstMeldPending, meldPoints, minMeld);
-}
-
 enum { RK_PH_IDLE = 0,      // waiting for my turn
        RK_PH_BUSY,          // placing tiles
        RK_PH_ENDING,        // end-of-turn move sent, waiting for the turn to pass
@@ -1921,23 +1910,6 @@ static int rkGateDecide(const RKGateIn *g, int forRig) {
     return RK_GATE_OK;
 }
 
-// The deck rig's own check, used whatever rkGateDecide says. The rig rewrites the
-// game's master copy of the cards, so in a match with another person it would
-// change that person's game; it runs only when the match is provably me against
-// the game's AI on this device. Anything unread keeps it off.
-static int rkRigGateDecide(const RKGateIn *g) {
-    if (!g || !g->readable) return RK_GATE_NODATA;
-    if (g->playersType != g->singleValue) return RK_GATE_NOTSINGLE;
-    if (g->humans != 1) return RK_GATE_HUMANS;
-    if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
-    if (g->competition != 0) return RK_GATE_COMPETITION;
-    // offline, or online in a room only I am in and nobody can join
-    if (g->offline != 1 && g->soloRoom != 1) return RK_GATE_ONLINE;
-    if (g->master != 1) return RK_GATE_NOTMASTER;
-    if (g->affectsScore != 0) return RK_GATE_SCORE;
-    return RK_GATE_OK;
-}
-
 static const char *rkGateWhy(int code) {
     switch (code) {
     case RK_GATE_OK:          return "봇전";
@@ -1954,209 +1926,240 @@ static const char *rkGateWhy(int code) {
 }
 // RK_GATE_CORE_END
 
-// RK_RIG_CORE_BEGIN
-// Deck rig plan, any rack size. The rig may run on any of my turns, so the plan is
-// for my rack as it is now: n tiles that go down on their own as runs (3+
-// consecutive numbers of one colour; at most two runs per colour, since each tile
-// exists twice), with exactly `jokers` of them jokers standing in a run (at most
-// one per run). Numbered tiles come only from what is available to me, my rack plus
-// the draw stack (avail[c][n]); a tile another player holds is never used.
-// Among such hands the plan, in this order:
-//   1. keeps as many of my current numbered rack tiles as it can (rackCnt), so the
-//      fewest cards change;
-//   2. uses numbers whose other copy no other player holds (opp[c][n]: copies on
-//      other players' racks), as far as it can;
-//   3. then, with seed != 0, picks at random among the rest, so the hand is spread
-//      over 1..13 rather than the highest numbers; with seed == 0 it takes the most
-//      points (deterministic, for tests).
-// minPts (30 while my first meld is still to come, else 0) is a floor on the
-// points, jokers counting as the number they stand for.
-// out[i] = {colour, number 1..13}, colour -1 for a joker (number = the one it
-// stands for), run by run. Returns the plan's points, or 0 when no such hand exists.
-#define RK_RIG_MAX 104                 // 4 colours x 2 runs x 13
-#define RK_RIG_PCAP 31
-#define RK_RIG_JMAX 2
-typedef struct { signed char s1, l1, j1, s2, l2, j2; } RkRigPair;   // j: joker index in the run, -1 none
-static unsigned rkRigRand(unsigned *st) { *st = *st * 1103515245u + 12345u; return (*st >> 16) & 0x7fff; }
-static int rkRigPlanN(const int avail[NCOL][NNUM + 1], const int rackCnt[NCOL][NNUM + 1],
-                      const int opp[NCOL][NNUM + 1], int jokers, int n, int minPts,
-                      unsigned seed, int out[][2]) {
-    if (n < 3 || n > RK_RIG_MAX || jokers < 0 || jokers > RK_RIG_JMAX || jokers > n) return 0;
-    if (minPts < 0) minPts = 0;
-    const int cap = minPts < RK_RIG_PCAP ? minPts : RK_RIG_PCAP - 1;
-    unsigned rs = seed;
-    // per colour: best score for (tiles t, capped points pc, jokers jk)
-    static long best[NCOL][27][RK_RIG_PCAP][RK_RIG_JMAX + 1];
-    static int bestPts[NCOL][27][RK_RIG_PCAP][RK_RIG_JMAX + 1];
-    static RkRigPair bestPair[NCOL][27][RK_RIG_PCAP][RK_RIG_JMAX + 1];
-    int runS[80], runL[80], nRun = 0;
-    runS[nRun] = 0; runL[nRun] = 0; nRun++;                   // no run
-    for (int L = 3; L <= NNUM; L++)
-        for (int st = 1; st + L - 1 <= NNUM; st++) { runS[nRun] = st; runL[nRun] = L; nRun++; }
-    for (int c = 0; c < NCOL; c++) {
-        for (int t = 0; t < 27; t++) for (int q = 0; q < RK_RIG_PCAP; q++)
-            for (int x = 0; x <= RK_RIG_JMAX; x++) best[c][t][q][x] = -1;
-        for (int i = 0; i < nRun; i++)
-            for (int j = 0; j <= i; j++)                      // j == 0: one run (or none)
-                for (int p1 = -1; p1 < (jokers ? runL[i] : 0); p1++)
-                    for (int p2 = -1; p2 < (jokers ? runL[j] : 0); p2++) {
-                        const int jk = (p1 >= 0) + (p2 >= 0);
-                        if (jk > jokers) continue;
-                        int used[NNUM + 2]; memset(used, 0, sizeof used);
-                        int pts = 0, ok = 1, kept = 0, fresh = 0;
-                        for (int k = 0; k < runL[i]; k++) { pts += runS[i] + k; if (k != p1) used[runS[i] + k]++; }
-                        for (int k = 0; k < runL[j]; k++) { pts += runS[j] + k; if (k != p2) used[runS[j] + k]++; }
-                        for (int v = 1; v <= NNUM && ok; v++) {
-                            if (used[v] > avail[c][v]) ok = 0;
-                            kept += used[v] < rackCnt[c][v] ? used[v] : rackCnt[c][v];
-                            if (used[v] && opp[c][v] == 0) fresh += used[v];
-                        }
-                        if (!ok) continue;
-                        const int t = runL[i] + runL[j];
-                        const int pc = pts < cap ? pts : cap;
-                        const long tie = seed ? (long)rkRigRand(&rs) % 1000 : pts;
-                        const long score = (long)kept * 100000000L + (long)fresh * 10000L + tie;
-                        if (score > best[c][t][pc][jk]) {
-                            best[c][t][pc][jk] = score; bestPts[c][t][pc][jk] = pts;
-                            RkRigPair *pr = &bestPair[c][t][pc][jk];
-                            pr->s1 = (signed char)runS[i]; pr->l1 = (signed char)runL[i]; pr->j1 = (signed char)p1;
-                            pr->s2 = (signed char)runS[j]; pr->l2 = (signed char)runL[j]; pr->j2 = (signed char)p2;
-                        }
-                    }
-    }
-    // colours combined: dp[c][t][pc][jk] over colours 0..c-1
-    static long dp[NCOL + 1][RK_RIG_MAX + 1][RK_RIG_PCAP][RK_RIG_JMAX + 1];
-    for (int c = 0; c <= NCOL; c++)
-        for (int t = 0; t <= RK_RIG_MAX; t++) for (int q = 0; q < RK_RIG_PCAP; q++)
-            for (int x = 0; x <= RK_RIG_JMAX; x++) dp[c][t][q][x] = -1;
-    dp[0][0][0][0] = 0;
-    for (int c = 0; c < NCOL; c++)
-        for (int t = 0; t <= n; t++) for (int q = 0; q <= cap; q++) for (int x = 0; x <= jokers; x++) {
-            if (dp[c][t][q][x] < 0) continue;
-            for (int tc = 0; tc < 27 && t + tc <= n; tc++) for (int qc = 0; qc <= cap; qc++)
-                for (int xc = 0; x + xc <= jokers; xc++) {
-                    if (best[c][tc][qc][xc] < 0) continue;
-                    const int nq = q + qc < cap ? q + qc : cap;
-                    const long v = dp[c][t][q][x] + best[c][tc][qc][xc];
-                    if (v > dp[c + 1][t + tc][nq][x + xc]) dp[c + 1][t + tc][nq][x + xc] = v;
-                }
+// RK_DEFEND_CORE_BEGIN
+// AUTO "block + shed" (막기+털기), bot matches only. After my first meld AUTO
+// normally draws unless it can go out. With the opponents' racks known, it first
+// asks whether drawing hands an opponent the game: can any opponent go out on the
+// board exactly as I leave it?
+//   - no: draw, as AUTO does now;
+//   - yes: play the move that stops every opponent from going out with the fewest
+//     of my tiles (block); when no move stops them, play the move that puts down
+//     the most points, so a loss costs less (shed).
+// Candidate moves: draw, the most I can put down, and the most I can put down
+// with one tile kind (or my jokers) kept back. No luring: nothing here plays tiles
+// to set up an opponent's move, because bots that do not play what was expected
+// made that lose in simulation. The check looks one move ahead only, at each
+// opponent's next turn on my board.
+//
+// It reads the opponents' racks, so it runs only when rkDefendGateDecide passes,
+// the same strict check as the deck rig: the match is me against the game's AI on
+// this device, nothing unread. When it fails, AUTO plays as before.
+
+// Same verdicts as the rig's check (RK_GATE_CORE): anything unread keeps it off.
+static int rkDefendGateDecide(const RKGateIn *g) {
+    if (!g || !g->readable) return RK_GATE_NODATA;
+    if (g->playersType != g->singleValue) return RK_GATE_NOTSINGLE;
+    if (g->humans != 1) return RK_GATE_HUMANS;
+    if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
+    if (g->competition != 0) return RK_GATE_COMPETITION;
+    if (g->offline != 1 && g->soloRoom != 1) return RK_GATE_ONLINE;
+    if (g->master != 1) return RK_GATE_NOTMASTER;
+    if (g->affectsScore != 0) return RK_GATE_SCORE;
+    return RK_GATE_OK;
+}
+
+enum { RK_DEF_MAX_OPP = 3 };
+typedef struct { int r[NCOL][NNUM + 1]; int j; int melded; } RKDefHand;
+
+static int rkDefCount(const RKDefHand *h, int withJokers) {
+    int n = withJokers ? h->j : 0;
+    for (int c = 0; c < NCOL; c++) for (int k = 1; k <= NNUM; k++) n += h->r[c][k];
+    return n;
+}
+
+// Every tile in a result's sets, as a board.
+static void rkDefResBoard(const RKResult *r, int b[NCOL][NNUM + 1], int *bj) {
+    memset(b, 0, sizeof(int) * NCOL * (NNUM + 1)); *bj = 0;
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++)
+        for (int q = 0; q < r->sets[s].n && q < NNUM; q++) {
+            const RKTile *t = &r->sets[s].t[q];
+            if (t->joker) (*bj)++;
+            else if (t->color >= 0 && t->color < NCOL && t->num >= 1 && t->num <= NNUM) b[t->color][t->num]++;
         }
-    if (dp[NCOL][n][cap][jokers] < 0) return 0;
-    // walk back: for each colour, find a (tc, qc, xc) and previous state that give the value
-    int tcs[NCOL], qcs[NCOL], xcs[NCOL];
-    int t = n, q = cap, x = jokers;
-    for (int c = NCOL; c >= 1; c--) {
-        int found = 0;
-        for (int tc = 0; tc < 27 && tc <= t && !found; tc++)
-            for (int qc = 0; qc <= cap && !found; qc++)
-                for (int xc = 0; xc <= x && !found; xc++) {
-                    if (best[c - 1][tc][qc][xc] < 0) continue;
-                    for (int pq = 0; pq <= cap && !found; pq++) {
-                        const int nq = pq + qc < cap ? pq + qc : cap;
-                        if (nq != q || dp[c - 1][t - tc][pq][x - xc] < 0) continue;
-                        if (dp[c - 1][t - tc][pq][x - xc] + best[c - 1][tc][qc][xc] != dp[c][t][q][x]) continue;
-                        tcs[c - 1] = tc; qcs[c - 1] = qc; xcs[c - 1] = xc;
-                        t -= tc; q = pq; x -= xc; found = 1;
-                    }
-                }
-        if (!found) return 0;
+}
+
+// Can h put down its whole rack on board (b, bj) in one turn? Before its first
+// meld it may not use the board: the rack alone must form sets worth minMeld+.
+static int rkDefCanGoOut(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *h, int minMeld) {
+    static RKResult r;
+    if (rkDefCount(h, 1) == 0) return 1;
+    int brd[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
+    memcpy(rack, h->r, sizeof rack);
+    if (h->melded) memcpy(brd, b, sizeof brd); else { memset(brd, 0, sizeof brd); bj = 0; }
+    int placed = rk_solve_ex(brd, rack, bj + h->j, 0, &r);   // every joker must go down
+    if (placed < 0 || placed != rkDefCount(h, 0)) return 0;
+    return h->melded || rkResultPoints(&r) >= minMeld;
+}
+
+static int rkDefAnyOut(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *opp, int nOpp, int minMeld) {
+    for (int i = 0; i < nOpp; i++) if (rkDefCanGoOut(b, bj, &opp[i], minMeld)) return 1;
+    return 0;
+}
+
+enum { RK_DEF_DRAW = 0, RK_DEF_PLAY = 1 };
+enum { RK_DEF_WHY_SAFE = 0,     // drawing is safe (AUTO as before)
+       RK_DEF_WHY_OUT,          // I go out
+       RK_DEF_WHY_BLOCK,        // a play that stops every opponent
+       RK_DEF_WHY_SHED,         // nothing stops them: shed the most points
+       RK_DEF_WHY_NOPLAY };     // an opponent goes out, and I have nothing to play
+enum { RK_DEF_HOLD_NONE = -1, RK_DEF_HOLD_JOKER = NCOL * (NNUM + 1) };
+typedef struct {
+    int kind;      // RK_DEF_DRAW / RK_DEF_PLAY
+    int why;       // RK_DEF_WHY_*
+    int hold;      // kept back: RK_DEF_HOLD_NONE, RK_DEF_HOLD_JOKER, or c * (NNUM + 1) + n
+    int played;    // my rack tiles put down, jokers included
+    int points;    // their penalty value: numbers, 30 per joker
+} RKDefPick;
+
+// The most `me` can put down using only its tiles minus the kept-back kind.
+// Returns tiles played (0: nothing), fills the board after it and the points shed.
+static int rkDefPlay(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *me, int hold,
+                     int nb[NCOL][NNUM + 1], int *nbj, int *pts, RKDefHand *left) {
+    static RKResult r;
+    int brd[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
+    memcpy(brd, b, sizeof brd); memcpy(rack, me->r, sizeof rack);
+    int rj = me->j;
+    if (hold == RK_DEF_HOLD_JOKER) rj = 0;
+    else if (hold >= 0) rack[hold / (NNUM + 1)][hold % (NNUM + 1)] = 0;
+    if (rk_solve_ex(brd, rack, bj, rj, &r) < 0) return 0;
+    rkDefResBoard(&r, nb, nbj);
+    *left = *me; *pts = 0;
+    int played = 0;
+    for (int c = 0; c < NCOL; c++) for (int k = 1; k <= NNUM; k++) {
+        int d = nb[c][k] - b[c][k];
+        if (d < 0 || d > me->r[c][k]) return 0;              // not a play from my rack
+        left->r[c][k] -= d; played += d; *pts += d * k;
     }
-    int k = 0, total = 0;
-    for (int c = 0; c < NCOL; c++) {
-        if (!tcs[c]) continue;
-        const RkRigPair *pr = &bestPair[c][tcs[c]][qcs[c]][xcs[c]];
-        total += bestPts[c][tcs[c]][qcs[c]][xcs[c]];
-        for (int v = 0; v < pr->l1; v++) { out[k][0] = v == pr->j1 ? -1 : c; out[k][1] = pr->s1 + v; k++; }
-        for (int v = 0; v < pr->l2; v++) { out[k][0] = v == pr->j2 ? -1 : c; out[k][1] = pr->s2 + v; k++; }
+    int dj = *nbj - bj;
+    if (dj < 0 || dj > me->j) return 0;
+    left->j -= dj; played += dj; *pts += 30 * dj;
+    return played;
+}
+
+// Decide my turn after my first meld. b/bj: the board; me: my rack (melded);
+// opp: the opponents' racks and whether each has made its first meld.
+static void rkDefendChoose(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *me,
+                           const RKDefHand *opp, int nOpp, int minMeld, RKDefPick *out) {
+    out->kind = RK_DEF_DRAW; out->why = RK_DEF_WHY_SAFE; out->hold = RK_DEF_HOLD_NONE;
+    out->played = 0; out->points = 0;
+    if (nOpp < 0) nOpp = 0;
+    if (nOpp > RK_DEF_MAX_OPP) nOpp = RK_DEF_MAX_OPP;
+    static int nb[NCOL][NNUM + 1];
+    int nbj, pts;
+    RKDefHand left;
+    if (rkDefCanGoOut(b, bj, me, minMeld)) {
+        int n = rkDefPlay(b, bj, me, RK_DEF_HOLD_NONE, nb, &nbj, &pts, &left);
+        out->kind = RK_DEF_PLAY; out->why = RK_DEF_WHY_OUT; out->played = n; out->points = pts;
+        return;
     }
-    if (k != n || total < minPts) return 0;
-    return total > 0 ? total : 1;
+    if (!rkDefAnyOut(b, bj, opp, nOpp, minMeld)) return;     // drawing is safe
+    // Candidates: everything, then each kind kept back (duplicates of an earlier
+    // rack left over are skipped).
+    static RKDefHand seen[NCOL * NNUM + 2];
+    int nSeen = 0;
+    int bestBlock = -2, blockN = 0, blockP = 0;
+    int bestShed = -2, shedN = 0, shedP = -1;
+    for (int hold = RK_DEF_HOLD_NONE; hold <= RK_DEF_HOLD_JOKER; hold++) {
+        if (hold >= 0 && hold < RK_DEF_HOLD_JOKER) {
+            int c = hold / (NNUM + 1), k = hold % (NNUM + 1);
+            if (k < 1 || !me->r[c][k]) continue;
+        }
+        if (hold == RK_DEF_HOLD_JOKER && !me->j) continue;
+        int n = rkDefPlay(b, bj, me, hold, nb, &nbj, &pts, &left);
+        if (n <= 0) continue;
+        int dup = 0;
+        for (int i = 0; i < nSeen && !dup; i++)
+            dup = seen[i].j == left.j && !memcmp(seen[i].r, left.r, sizeof left.r);
+        if (dup) continue;
+        if (nSeen < (int)(sizeof seen / sizeof seen[0])) seen[nSeen++] = left;
+        if (!rkDefAnyOut(nb, nbj, opp, nOpp, minMeld)) {
+            if (bestBlock == -2 || n < blockN) { bestBlock = hold; blockN = n; blockP = pts; }
+        } else if (pts > shedP) {
+            bestShed = hold; shedN = n; shedP = pts;
+        }
+    }
+    out->kind = RK_DEF_PLAY;
+    if (bestBlock != -2) {
+        out->why = RK_DEF_WHY_BLOCK; out->hold = bestBlock; out->played = blockN; out->points = blockP;
+    } else if (bestShed != -2) {
+        out->why = RK_DEF_WHY_SHED; out->hold = bestShed; out->played = shedN; out->points = shedP;
+    } else {
+        out->kind = RK_DEF_DRAW; out->why = RK_DEF_WHY_NOPLAY;
+    }
+}
+// RK_DEFEND_CORE_END
+
+// RK_RIG_CORE_BEGIN
+// Deck rig plan: 14 tiles for my opening hand that form four runs of 4, 4, 3 and 3
+// tiles in four different colours (so the whole hand can go down on the first
+// turn), taken only from tiles that are actually available to me: my rack plus the
+// draw stack (avail[c][n], numbered tiles only; opponents' tiles are never used).
+// Highest total wins; ties keep the first found. out[i] = {colour, number 1..13},
+// listed run by run. Returns the points, or 0 when no such hand is available.
+static int rkRigPlan(const int avail[NCOL][NNUM + 1], int out[14][2]) {
+    static const int perm[24][4] = {
+        {0,1,2,3},{0,1,3,2},{0,2,1,3},{0,2,3,1},{0,3,1,2},{0,3,2,1},
+        {1,0,2,3},{1,0,3,2},{1,2,0,3},{1,2,3,0},{1,3,0,2},{1,3,2,0},
+        {2,0,1,3},{2,0,3,1},{2,1,0,3},{2,1,3,0},{2,3,0,1},{2,3,1,0},
+        {3,0,1,2},{3,0,2,1},{3,1,0,2},{3,1,2,0},{3,2,0,1},{3,2,1,0} };
+    static const int lens[4] = { 4, 4, 3, 3 };
+    int best = 0, bestP = -1, bestS[4] = { 0, 0, 0, 0 };
+    for (int p = 0; p < 24; p++) {
+        // each run's colour is fixed by the permutation; the best start per run is
+        // independent of the others (different colours never share a tile)
+        int tot = 0, st[4], ok = 1;
+        for (int r = 0; r < 4 && ok; r++) {
+            const int c = perm[p][r], L = lens[r];
+            int bs = 0, bp = 0;
+            for (int s = NNUM - L + 1; s >= 1; s--) {
+                int good = 1, pts = 0;
+                for (int n = s; n < s + L; n++) { if (avail[c][n] < 1) { good = 0; break; } pts += n; }
+                if (good && pts > bp) { bp = pts; bs = s; }
+            }
+            if (!bs) ok = 0; else { st[r] = bs; tot += bp; }
+        }
+        if (ok && tot > best) { best = tot; bestP = p; for (int r = 0; r < 4; r++) bestS[r] = st[r]; }
+    }
+    if (bestP < 0) return 0;
+    int k = 0;
+    for (int r = 0; r < 4; r++)
+        for (int n = bestS[r]; n < bestS[r] + lens[r]; n++) { out[k][0] = perm[bestP][r]; out[k][1] = n; k++; }
+    return best;
 }
 
 // Which of my rack tiles stay and which must be swapped for a stack tile.
-// rack[i] / stack[j] = {colour, number, joker}. plan = rkRigPlanN's nRack tiles
-// (colour -1: a joker). keep[i] = 1 for rack tiles that already fill a plan slot
-// (a rack joker fills a joker slot). For every other rack tile, give[k] = rack index
-// and take[k] = stack index of a stack tile that fills a missing slot (k < return
-// value). Returns the number of swaps, or -1 when the plan cannot be completed
-// (then nothing is to be changed).
+// rack[i] / stack[j] = {colour, number, joker}. plan = rkRigPlan's 14 tiles.
+// keep[i] = 1 for rack tiles that already fill a plan slot. For every other rack
+// tile, give[k] = rack index and take[k] = stack index of a stack tile that fills
+// a missing slot (k < return value). Returns the number of swaps, or -1 when the
+// plan cannot be completed (then nothing is to be changed).
 static int rkRigMatch(const int rack[][3], int nRack, const int stack[][3], int nStack,
-                      const int plan[][2], int *keep, int *give, int *take) {
-    int need[NCOL][NNUM + 1], needJ = 0;
+                      const int plan[14][2], int *keep, int *give, int *take) {
+    int need[NCOL][NNUM + 1];
     memset(need, 0, sizeof need);
-    if (nRack < 1 || nRack > RK_RIG_MAX) return -1;
-    for (int i = 0; i < nRack; i++) {
-        if (plan[i][0] < 0) needJ++;
-        else if (plan[i][0] < NCOL && plan[i][1] >= 1 && plan[i][1] <= NNUM) need[plan[i][0]][plan[i][1]]++;
-        else return -1;
-    }
+    for (int i = 0; i < 14; i++) need[plan[i][0]][plan[i][1]]++;
     for (int i = 0; i < nRack; i++) {
         keep[i] = 0;
         const int c = rack[i][0], n = rack[i][1];
-        if (rack[i][2]) { if (needJ > 0) { needJ--; keep[i] = 1; } continue; }
-        if (c < 0 || c >= NCOL || n < 1 || n > NNUM) continue;
+        if (rack[i][2] || c < 0 || c >= NCOL || n < 1 || n > NNUM) continue;
         if (need[c][n] > 0) { need[c][n]--; keep[i] = 1; }
     }
     int nSwap = 0, used[256];
     if (nStack > 256) nStack = 256;
     memset(used, 0, sizeof used);
     int ri = 0;
-    for (int slot = 0; slot < NCOL * NNUM + 1; slot++) {
-        const int isJ = slot == NCOL * NNUM;
-        const int c = isJ ? 0 : slot / NNUM, n = isJ ? 0 : slot % NNUM + 1;
-        int *cnt = isJ ? &needJ : &need[c][n];
-        while (*cnt > 0) {
-            int j = -1;
-            for (int q = 0; q < nStack; q++) {
-                if (used[q]) continue;
-                if (isJ ? stack[q][2] != 0 : (!stack[q][2] && stack[q][0] == c && stack[q][1] == n)) { j = q; break; }
+    for (int c = 0; c < NCOL; c++)
+        for (int n = 1; n <= NNUM; n++)
+            while (need[c][n] > 0) {
+                int j = -1;
+                for (int q = 0; q < nStack; q++)
+                    if (!used[q] && !stack[q][2] && stack[q][0] == c && stack[q][1] == n) { j = q; break; }
+                while (ri < nRack && keep[ri]) ri++;
+                if (j < 0 || ri >= nRack) return -1;
+                used[j] = 1; give[nSwap] = ri; take[nSwap] = j; nSwap++; ri++;
+                need[c][n]--;
             }
-            while (ri < nRack && keep[ri]) ri++;
-            if (j < 0 || ri >= nRack) return -1;
-            used[j] = 1; give[nSwap] = ri; take[nSwap] = j; nSwap++; ri++;
-            (*cnt)--;
-        }
-    }
     return nSwap;
-}
-// AI draw rig: how much a numbered tile would help a rack (rackCnt: its numbered
-// tiles, rackJ: its jokers). Counts the rack tiles it could sit with in a set: the
-// same colour one or two numbers away (a run), and the same number in another
-// colour (a group); a tile the rack already holds counts too, and jokers make
-// every tile a little more useful. Lower is less useful.
-static int rkDrawUse(const int rackCnt[NCOL][NNUM + 1], int rackJ, int c, int n) {
-    int u = rackJ;
-    for (int d = -2; d <= 2; d++) {
-        const int v = n + d;
-        if (v < 1 || v > NNUM) continue;
-        u += rackCnt[c][v] * (d == 0 ? 1 : (d == -1 || d == 1) ? 3 : 2);
-    }
-    for (int o = 0; o < NCOL; o++) if (o != c && rackCnt[o][n]) u += 3;
-    return u;
-}
-
-// Picks up to `count` stack tiles that help the rack least: never a joker; ties go
-// to the higher number (more points left on the AI's rack at the end). pick[k] =
-// stack index, least useful first. Returns how many were picked.
-static int rkDrawPick(const int rackCnt[NCOL][NNUM + 1], int rackJ, const int stack[][3], int nStack,
-                      int count, int *pick) {
-    int k = 0;
-    for (; k < count; k++) {
-        int bestI = -1, bestU = 0, bestN = 0;
-        for (int i = 0; i < nStack; i++) {
-            if (stack[i][2]) continue;
-            const int c = stack[i][0], n = stack[i][1];
-            if (c < 0 || c >= NCOL || n < 1 || n > NNUM) continue;
-            int taken = 0;
-            for (int q = 0; q < k; q++) if (pick[q] == i) taken = 1;
-            if (taken) continue;
-            const int u = rkDrawUse(rackCnt, rackJ, c, n);
-            if (bestI < 0 || u < bestU || (u == bestU && n > bestN)) { bestI = i; bestU = u; bestN = n; }
-        }
-        if (bestI < 0) break;
-        pick[k] = bestI;
-    }
-    return k;
 }
 // RK_RIG_CORE_END
 
@@ -3027,13 +3030,96 @@ static int rkBotGate(BOOL forRig) {
     double now = CFAbsoluteTimeGetCurrent();
     if (now - sAt[k] < 1.0) return sCode[k];
     RKGateIn g = rkBotGateRead(forRig);
-    int code = forRig ? rkRigGateDecide(&g) : rkGateDecide(&g, 0);
+    int code = rkGateDecide(&g, forRig);
     if (code != sCode[k] || sAt[k] < 0)
         RKLOG(@"[gate] %s: %@ (type=%d humans=%d clients=%d notAI=%d comp=%d offline=%d solo=%d master=%d score=%d)",
               forRig ? "rig" : "auto", [NSString stringWithUTF8String:rkGateWhy(code)], g.playersType, g.humans, g.clients,
               g.othersNotAI, g.competition, g.offline, g.soloRoom, g.master, g.affectsScore);
     sAt[k] = now; sCode[k] = code;
     return code;
+}
+
+// Block + shed's check (rkDefendGateDecide), cached for a second like rkBotGate.
+// It needs the master/score facts too, so it reads as the rig does. clients: the
+// match's client count from the same read (-1 unread).
+static int rkDefendGate(int *clients) {
+    static double sAt = -1e9;
+    static int sCode = RK_GATE_NODATA, sClients = -1;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - sAt >= 1.0) {
+        RKGateIn g = rkBotGateRead(YES);
+        int code = rkDefendGateDecide(&g);
+        if (code != sCode || sAt < 0)
+            RKLOG(@"[gate] defend: %@", [NSString stringWithUTF8String:rkGateWhy(code)]);
+        sAt = now; sCode = code; sClients = g.clients;
+    }
+    if (clients) *clients = sClients;
+    return sCode;
+}
+
+// FirstMeldPlaced of the client with this player id: 1 placed, 0 not yet, -1 unread.
+static int rkClientFirstMeld(NSString *cid) {
+    static size_t sOff = 0; static BOOL sTried = NO;
+    if (!sTried) {
+        sTried = YES;
+        void *cls = f_class_from_name(gAsmImg, "", "RmkbGameClient");
+        const RKFieldSpec fs[] = { {"FirstMeldPlaced", &sOff}, {NULL, NULL} };
+        if (rkResolveFields(cls, fs) != 1) sOff = 0;
+    }
+    if (!sOff || !cid.length || !f_string_new) return -1;
+    void *gd = rkGameData();
+    void *s = gd ? f_string_new(cid.UTF8String) : NULL;
+    void *client = s ? rkInvoke1(gd, "ClientByID", s) : NULL;
+    if (!client) return -1;
+    NSString *got = rkClientID(client);
+    if (![got isEqualToString:cid]) return -1;             // not the client asked for
+    return *(bool *)((char *)client + sOff) ? 1 : 0;
+}
+
+// The board, my rack and each opponent's rack from the gathered tiles, for block +
+// shed. Returns the number of opponents, or -1 when anything does not add up (a
+// face off the grid, an opponent whose first meld cannot be read, more owners than
+// the match has opponents, an empty rack); the caller then plays plain AUTO.
+static int rkDefendRead(NSArray<NSDictionary *> *tiles, int expectOpp,
+                        int board[NCOL][NNUM + 1], int *bj, RKDefHand *me, RKDefHand *opp,
+                        NSString **why) {
+    memset(board, 0, sizeof(int) * NCOL * (NNUM + 1)); *bj = 0;
+    memset(me, 0, sizeof *me); me->melded = 1;
+    NSMutableArray<NSString *> *owners = [NSMutableArray array];
+    for (NSDictionary *t in tiles) {
+        const int loc = [t[@"loc"] intValue];
+        const BOOL j = [t[@"j"] boolValue], mine = [t[@"mine"] boolValue];
+        const int c = [t[@"c"] intValue], n = [t[@"n"] intValue];
+        if (loc != 1 && loc != 2) continue;
+        if (!j && (c < 0 || c >= NCOL || n < 1 || n > NNUM)) { *why = @"타일 값 이상"; return -1; }
+        RKDefHand *h = NULL;
+        if (loc == 2) {
+            if (j) (*bj)++; else board[c][n]++;
+            continue;
+        }
+        if (mine) h = me;
+        else {
+            NSString *o = t[@"owner"];
+            if (![o isKindOfClass:[NSString class]] || !o.length) { *why = @"상대 타일 주인 모름"; return -1; }
+            NSUInteger k = [owners indexOfObject:o];
+            if (k == NSNotFound) {
+                if ((int)owners.count >= RK_DEF_MAX_OPP) { *why = @"상대가 너무 많음"; return -1; }
+                k = owners.count;
+                [owners addObject:o];
+                memset(&opp[k], 0, sizeof opp[k]);
+            }
+            h = &opp[k];
+        }
+        if (j) h->j++; else h->r[c][n]++;
+    }
+    if ((int)owners.count != expectOpp) { *why = @"상대 손패를 다 못 읽음"; return -1; }
+    for (int i = 0; i < (int)owners.count; i++) {
+        if (rkDefCount(&opp[i], 1) == 0) { *why = @"상대 손패가 비어 있음"; return -1; }
+        int fm = rkClientFirstMeld(owners[i]);
+        if (fm < 0) { *why = @"상대 첫 등록 여부를 못 읽음"; return -1; }
+        opp[i].melded = fm;
+    }
+    return (int)owners.count;
 }
 
 static NSString *rkGateMsg(int code) {
@@ -3186,11 +3272,14 @@ static UILabel *gSpeedLabel = nil;
 static BOOL gRigDeck = NO;
 static NSString * const kRigKey = @"rk_rig";
 static UIButton *gRigBtn = nil;     // the deck-rig checkbox in AUTO's settings panel
-static NSString * const kDrawKey = @"rk_ai_draw";
-static NSString * const kDrawEndKey = @"rk_ai_draw_end";   // 1 = front, 2 = back (learnt)
-static BOOL gDrawRig = NO;          // AI draw rig: the AI's next draw is a tile it cannot use
-static UIButton *gDrawBtn = nil;    // its checkbox, under the deck rig's
 static UILabel *gRigNoteLabel = nil; // under it: whether the rig can apply here, and why not
+// AUTO block + shed (RK_DEFEND_CORE): off unless ticked; runs only in a bot match.
+static BOOL gDefend = NO;
+static NSString * const kDefendKey = @"rk_defend";
+static UIButton *gDefendBtn = nil;     // its checkbox in AUTO's settings panel
+static UILabel *gDefendNoteLabel = nil; // under it: whether it can run here, and why not
+static int gDefendExpect = 0;           // rack tiles the chosen block/shed play puts down
+static NSString *gDefendMsg = nil;      // its toast
 static NSTimer *gPanelTimer = nil;   // refreshes that line while the panel is open
 
 static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
@@ -3218,62 +3307,18 @@ static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
 // Taking over as Photon master and forcing CurrentSeat only touched copies too,
 // and in an online room would have affected other players, so both are gone.
 //
-// Now, in a bot match only (rkBotGate(YES) -> rkRigGateDecide: me against the AI,
-// offline or alone in a closed room, this device holding the master copy, a match
-// that does not count toward scores), on each of my turns: if my rack can already
-// go out this turn (rk_solve_ex with the board, or my rack alone with 30+ points
-// before my first meld), nothing changes. Otherwise the plan (rkRigPlanN) picks as
-// many tiles as my rack holds from my rack and the draw stack, keeping as many of
-// my rack tiles as it can; for each rack card that is not in the plan, that card and a
+// Now, in a bot match only (rkBotGate(YES): offline, me against the AI, this
+// device holding the master copy, a match that does not count toward scores),
+// before anyone has played: the plan (rkRigPlan) picks 14 tiles from my rack and
+// the draw stack; for each rack card that is not in the plan, that card and a
 // stack card holding a missing plan tile exchange identities (CardID and value),
 // in the master copy, with CardsByCardIDs (and Cards[], when it is indexed by ID)
 // kept in step. Nothing moves between lists, so the stack and every hand keep
 // their sizes. The master copy is then published the game's own way
 // (MultiplayerMasterRef.UpdateGameDataInRoom), which offline goes nowhere but this
 // device's own view. If any step fails, the swaps done so far are undone.
-// 1 = this is the game's last round, 0 = not (or unknown). *why: what said so.
-// Read from my RmkbGameClient.IsFinalRound (the flag the game shows its "final
-// round" banner from), or the draw stack (RmkbGameData.StackCards) being empty,
-// since no tile can be drawn then and only placing lowers my rack's points.
-static int rkFinalRound(const char **why) {
-    *why = "no";
-    static size_t sFinal = 0, sStack = 0; static BOOL sTried = NO;
-    if (!sTried) {
-        sTried = YES;
-        void *cls = f_class_from_name(gAsmImg, "", "RmkbGameClient");
-        const RKFieldSpec fs[] = { {"IsFinalRound", &sFinal}, {NULL, NULL} };
-        if (rkResolveFields(cls, fs) != 1) sFinal = 0;
-        void *gcls = f_class_from_name(gAsmImg, "", "RmkbGameData");
-        if (gcls) rkFieldInfo(gcls, "StackCards", &sStack, NULL);
-        RKLOG(@"[turn] IsFinalRound@0x%zx StackCards@0x%zx", sFinal, sStack);
-    }
-    void *me = sFinal ? rkMyClient() : NULL;
-    if (me && *(bool *)((char *)me + sFinal)) { *why = "IsFinalRound"; return 1; }
-    void *gd = sStack ? rkGameData() : NULL;
-    void **items = NULL; int n = -1;
-    if (gd && rkListItems(*(void **)((char *)gd + sStack), &items, &n) && n == 0) {
-        *why = "stack empty"; return 1;
-    }
-    return 0;
-}
-
-// Host guard for the deck rig and the AI draw rig, checked on its own right before
-// either touches the master copy, whatever the bot-match check says: this device
-// must be the Photon master client AND hold the live RmkbMasterClient with the
-// game's master data. On any other device the data is only a copy that the host
-// overwrites, so nothing would stick; and these rigs never run anywhere else.
-static BOOL rkIsHost(void **mgdOut) {
-    *mgdOut = NULL;
-    if (rkPhotonFlag("get_IsMasterClient") != 1) return NO;
-    void *mgd = NULL;
-    if (!rkMasterClient(&mgd) || !mgd) return NO;
-    *mgdOut = mgd;
-    return YES;
-}
-
 static double gRigSyncUntil = 0;     // AUTO waits for the view until then
-static int gRigIDs[RK_RIG_MAX], gRigNIDs = 0; // my rack's card IDs after the rig
-static BOOL gRigTurnDone = NO;      // this turn of mine is rigged (or needed nothing)
+static int gRigIDs[14], gRigNIDs = 0; // my rack's card IDs after the rig
 static double gRigLastTry = -1e9;
 static NSString *gRigNote = nil;     // last outcome, for the toast
 
@@ -3304,19 +3349,17 @@ static void rkCardSwapIdentity(void *a, void *b) {
     rkWriteCardValue(b, ca, na, ja);
 }
 
-// One attempt. Returns the swaps made (0: my rack can already go out, so it is left
-// as it is), or -1 when nothing was changed for a reason in gRigNote.
-static int rkRigMaster(void) {
+// One attempt. Returns YES when my rack is (now) the planned hand.
+static BOOL rkRigMaster(void) {
     gRigNote = nil;
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) {
-        gRigNote = @"타일 정보를 아직 못 읽음"; return -1;
+        gRigNote = @"타일 정보를 아직 못 읽음"; return NO;
     }
     int gate = rkBotGate(YES);
-    if (gate != RK_GATE_OK) { gRigNote = rkGateMsg(gate); return -1; }
+    if (gate != RK_GATE_OK) { gRigNote = rkGateMsg(gate); return NO; }
     void *mgd = NULL;
-    if (!rkIsHost(&mgd)) { gRigNote = @"이 기기가 호스트가 아님 — 덱조작 안 함"; return -1; }
     void *mc = rkMasterClient(&mgd);
-    if (!mc || !mgd) { gRigNote = @"게임 기준 데이터를 못 찾음"; return -1; }
+    if (!mc || !mgd) { gRigNote = @"게임 기준 데이터를 못 찾음"; return NO; }
 
     static size_t oByID = 0, oBoard = 0, oStack = 0, oByPlayer = 0, oCards = 0, oMM = 0;
     static BOOL sRes = NO;
@@ -3332,93 +3375,39 @@ static int rkRigMaster(void) {
         RKLOG(@"[rig] ByID@0x%zx Board@0x%zx Stack@0x%zx ByPlayer@0x%zx Cards@0x%zx MM@0x%zx",
               oByID, oBoard, oStack, oByPlayer, oCards, oMM);
     }
-    if (!oByID || !oBoard || !oStack || !oByPlayer || !oMM) { gRigNote = @"게임 데이터 구조가 다름"; return -1; }
+    if (!oByID || !oBoard || !oStack || !oByPlayer || !oMM) { gRigNote = @"게임 데이터 구조가 다름"; return NO; }
     void **board = NULL, **stack = NULL, **rack = NULL; int nBoard = 0, nStack = 0, nRack = 0;
     if (!rkListItems(*(void **)((char *)mgd + oBoard), &board, &nBoard) ||
         !rkListItems(*(void **)((char *)mgd + oStack), &stack, &nStack)) {
-        gRigNote = @"보드/더미를 못 읽음"; return -1;
+        gRigNote = @"보드/더미를 못 읽음"; return NO;
     }
+    if (nBoard != 0) { gRigNote = @"이미 진행 중인 판 — 다음 판 시작 때 적용"; return NO; }
     void *myKey = f_string_new ? f_string_new(gMyID.UTF8String) : NULL;
     void *myList = myKey ? rkInvoke1(*(void **)((char *)mgd + oByPlayer), "get_Item", myKey) : NULL;
-    if (!rkListItems(myList, &rack, &nRack) || nRack < 1 || nRack > RK_RIG_MAX ||
-        nStack < 0 || nStack > 256) {
-        gRigNote = @"내 손패를 못 읽음"; return -1;
+    if (!rkListItems(myList, &rack, &nRack) || nRack != 14 || nStack < 1 || nStack > 256) {
+        gRigNote = @"내 손패 14장을 못 읽음"; return NO;
     }
 
-    static int rk[RK_RIG_MAX][3], st[256][3];
-    int avail[NCOL][NNUM + 1], rackCnt[NCOL][NNUM + 1], boardCnt[NCOL][NNUM + 1];
-    int rackJ = 0, boardJ = 0;
-    memset(avail, 0, sizeof avail); memset(rackCnt, 0, sizeof rackCnt); memset(boardCnt, 0, sizeof boardCnt);
-    for (int i = 0; i < nBoard; i++) {
-        int c = 0, n0 = 0; bool j = false;
-        if (!board[i] || !rkReadCardValue(board[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return -1; }
-        if (j) boardJ++;
-        else if (c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) boardCnt[c][n0 + 1]++;
-    }
+    int rk[14][3], st[256][3], avail[NCOL][NNUM + 1];
+    memset(avail, 0, sizeof avail);
     for (int i = 0; i < nRack; i++) {
         int c = 0, n0 = 0; bool j = false;
-        if (!rack[i] || !rkReadCardValue(rack[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return -1; }
+        if (!rack[i] || !rkReadCardValue(rack[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return NO; }
         rk[i][0] = c; rk[i][1] = n0 + 1; rk[i][2] = j;
-        if (j) rackJ++;
-        else if (c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) { avail[c][n0 + 1]++; rackCnt[c][n0 + 1]++; }
+        if (!j && c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) avail[c][n0 + 1]++;
     }
-    // Already a winning rack: leave it. Before my first meld (or unknown) my rack
-    // must go down alone with 30+ points; after it, with the board's help.
-    const int fm = rkFirstMeldPending();
-    const BOOL pending = fm != 0;
-    {
-        static RKResult res;
-        int zero[NCOL][NNUM + 1]; memset(zero, 0, sizeof zero);
-        int rc[NCOL][NNUM + 1]; memcpy(rc, rackCnt, sizeof rc);
-        if (pending) rk_solve_ex(zero, rc, 0, rackJ, &res);
-        else         rk_solve_ex(boardCnt, rc, boardJ, rackJ, &res);
-        const int put = rkRackTilesPlaced(&res, pending ? 0 : boardJ);
-        if (put == nRack && (!pending || rkResultPoints(&res) >= RK_MIN_FIRST_MELD)) {
-            gRigNote = @"이미 이번 차례에 다 낼 수 있음 — 그대로 둠";
-            RKLOG(@"[rig] rack of %d can go out as it is (firstMeld=%d), left alone", nRack, fm);
-            return 0;
-        }
-    }
-    int stackJ = 0;
     for (int i = 0; i < nStack; i++) {
         int c = 0, n0 = 0; bool j = false;
-        if (!stack[i] || !rkReadCardValue(stack[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return -1; }
+        if (!stack[i] || !rkReadCardValue(stack[i], &c, &n0, &j)) { gRigNote = @"카드 값을 못 읽음"; return NO; }
         st[i][0] = c; st[i][1] = n0 + 1; st[i][2] = j;
-        if (j) stackJ++;
-        else if (c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) avail[c][n0 + 1]++;
+        if (!j && c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) avail[c][n0 + 1]++;
     }
-    // Tiles on other players' racks: every card (Cards[]) minus board, stack and
-    // mine. Only used to prefer numbers nobody else holds; unread = none held.
-    int opp[NCOL][NNUM + 1]; memset(opp, 0, sizeof opp);
-    {
-        void **all = NULL; int nAll = 0;
-        if (oCards && rkListItems(*(void **)((char *)mgd + oCards), &all, &nAll) && nAll > 0) {
-            for (int i = 0; i < nAll; i++) {
-                int c = 0, n0 = 0; bool j = false;
-                if (all[i] && rkReadCardValue(all[i], &c, &n0, &j) && !j &&
-                    c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) opp[c][n0 + 1]++;
-            }
-            for (int c = 0; c < NCOL; c++) for (int v = 1; v <= NNUM; v++) {
-                opp[c][v] -= avail[c][v] + boardCnt[c][v];
-                if (opp[c][v] < 0) opp[c][v] = 0;
-            }
-        }
-    }
-    // Jokers: only the ones already mine or still in the stack (never another
-    // player's or one on the board), two at most; fewer when no hand fits them.
-    static int plan[RK_RIG_MAX][2], keep[RK_RIG_MAX], give[RK_RIG_MAX], take[RK_RIG_MAX];
-    int jWant = rackJ + stackJ; if (jWant > RK_RIG_JMAX) jWant = RK_RIG_JMAX;
-    unsigned seed = (unsigned)(CFAbsoluteTimeGetCurrent() * 1000.0) | 1u;
-    int pts = 0, jUsed = jWant;
-    for (; jUsed >= 0 && !pts; jUsed--)
-        pts = rkRigPlanN(avail, rackCnt, opp, jUsed, nRack, pending ? RK_MIN_FIRST_MELD : 0, seed, plan);
-    jUsed++;
+    int plan[14][2];
+    int pts = rkRigPlan(avail, plan);
+    int keep[14], give[14], take[14];
     int nSwap = pts ? rkRigMatch((const int (*)[3])rk, nRack, (const int (*)[3])st, nStack,
                                  (const int (*)[2])plan, keep, give, take) : -1;
-    if (nSwap < 0) {
-        gRigNote = nRack < 3 ? @"손패가 3장 미만 — 바꿀 조합 없음" : @"더미로 만들 수 있는 손패 조합이 없음";
-        return -1;
-    }
+    if (nSwap < 0) { gRigNote = @"만들 수 있는 손패 조합이 없음"; return NO; }
 
     void *byID = *(void **)((char *)mgd + oByID);
     void **cardsArr = NULL; int nCards = 0;
@@ -3455,30 +3444,25 @@ static int rkRigMaster(void) {
         }
         RKLOG(@"[rig] failed after %d/%d swaps, undone", done, nSwap);
         gRigNote = @"적용 중 실패 — 원래대로 되돌림";
-        return -1;
+        return NO;
     }
     gRigNIDs = 0;
-    for (int i = 0; i < nRack && i < RK_RIG_MAX; i++) gRigIDs[gRigNIDs++] = *(int *)((char *)rack[i] + OFF.card_CardID);
+    for (int i = 0; i < nRack && i < 14; i++) gRigIDs[gRigNIDs++] = *(int *)((char *)rack[i] + OFF.card_CardID);
     gRigSyncUntil = CFAbsoluteTimeGetCurrent() + 8.0;
-    RKLOG(@"[rig] rack %d tiles: planned hand %d points, %d jokers (firstMeld=%d), %d swaps with the stack, published",
-          nRack, pts, jUsed, fm, nSwap);
-    gRigNote = [NSString stringWithFormat:@"🃏 덱 조작 완료 (%d장 중 %d장 교체, %d점)", nRack, nSwap, pts];
-    return nSwap;
+    RKLOG(@"[rig] planned hand %d points, %d swaps with the stack, published", pts, nSwap);
+    gRigNote = [NSString stringWithFormat:@"🃏 덱 조작 완료 (%d점, %d장 교체)", pts, nSwap];
+    return YES;
 }
 
-// Try the rig on my turn (at most every 2 s until it works or finds nothing to
-// change; turnTick clears gRigTurnDone when the turn passes). Returns the swaps
-// made this call, 0 when nothing changed.
-static int rkRigMaybe(void) {
-    if (!gRigDeck || gRigTurnDone) return 0;
+// Try the rig at the start of a bot match (at most every 2 s until it works or
+// the match is under way).
+static void rkRigMaybe(void) {
+    if (!gRigDeck || gRigApplied) return;
     double now = CFAbsoluteTimeGetCurrent();
-    if (now - gRigLastTry < 2.0) return 0;
+    if (now - gRigLastTry < 2.0) return;
     gRigLastTry = now;
-    const int r = rkRigMaster();
-    if (r >= 0) gRigTurnDone = YES;
-    if (r > 0) gRigApplied = YES;
-    if (r < 0) RKLOG(@"[rig] not applied: %@", gRigNote ?: @"?");
-    return r > 0 ? r : 0;
+    if (rkRigMaster()) gRigApplied = YES;
+    else RKLOG(@"[rig] not applied: %@", gRigNote ?: @"?");
 }
 
 // 1: the view shows my rigged rack, 0: not yet, -1: no rig waiting.
@@ -3495,126 +3479,12 @@ static int rkRigViewSynced(NSArray *tiles) {
     return 0;
 }
 
-// ---- AI draw rig ----
-// In a bot match the AI's turns run on this device: the AI's move says "take a
-// card" (RmkbAIMove.IsTakeCard) and RmkbGameDataManipulator.DealCardToCurrentPlayer
-// hands it a card from the master copy's StackCards, a list shuffled once at the
-// start (RmkbMasterClient.ShuffleCards). So while an AI has the turn, the tiles at
-// the end(s) of that list are put to the ones that help its rack least
-// (rkDrawPick), by swapping list positions inside the stack: no card changes
-// identity, the stack keeps its size and nobody's rack is touched. Which end the
-// game deals from is not in the metadata: until a draw is seen, both ends are set;
-// each draw is logged ("[draw] ... took the front|back|another tile") and the end
-// it came from is remembered. Same bot-match check as the deck rig (rkBotGate(YES)).
-static int gDrawEnd = 0;             // 0 unknown, 1 front (index 0), 2 back (last)
-static NSString *gDrawWatchID = nil; // the AI whose draw is being watched
-static int gDrawWatchCount = -1, gDrawFrontID = -1, gDrawBackID = -1;
-static double gDrawLastTry = -1e9;
-
-static void rkDrawRigTick(void) {
-    if (!gDrawRig) return;
-    const double now = CFAbsoluteTimeGetCurrent();
-    if (now - gDrawLastTry < 0.5) return;
-    gDrawLastTry = now;
-    if (!gDrawEnd) {
-        const NSInteger e = [[NSUserDefaults standardUserDefaults] integerForKey:kDrawEndKey];
-        if (e == 1 || e == 2) gDrawEnd = (int)e;
-    }
-    if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) return;
-    if (rkBotGate(YES) != RK_GATE_OK) { gDrawWatchID = nil; return; }
-    void *mgd = NULL;
-    if (!rkIsHost(&mgd)) { gDrawWatchID = nil; return; }     // host only, see rkIsHost
-    static size_t oStack = 0, oByPlayer = 0; static BOOL sRes = NO;
-    if (!sRes) {
-        sRes = YES;
-        void *cls = f_object_get_class(mgd);
-        rkFieldInfo(cls, "StackCards", &oStack, NULL);
-        rkFieldInfo(cls, "CardsByPlayerID", &oByPlayer, NULL);
-    }
-    if (!oStack || !oByPlayer || !f_string_new) return;
-    void *byPlayer = *(void **)((char *)mgd + oByPlayer);
-
-    // 1. a draw by the AI being watched: which end did it come from?
-    if (gDrawWatchID.length) {
-        void **items = NULL; int n = 0;
-        void *key = f_string_new(gDrawWatchID.UTF8String);
-        void *list = key ? rkInvoke1(byPlayer, "get_Item", key) : NULL;
-        if (list && rkListItems(list, &items, &n)) {
-            if (gDrawWatchCount >= 0 && n == gDrawWatchCount + 1) {
-                int end = 0;
-                for (int i = 0; i < n; i++) {
-                    if (!items[i]) continue;
-                    const int id = *(int *)((char *)items[i] + OFF.card_CardID);
-                    if (id == gDrawFrontID) end = 1;
-                    else if (id == gDrawBackID) end = 2;
-                }
-                RKLOG(@"[draw] AI %@ took %s (front id %d, back id %d)", gDrawWatchID,
-                      end == 1 ? "the front tile" : end == 2 ? "the back tile" : "another tile",
-                      gDrawFrontID, gDrawBackID);
-                if (end && !gDrawEnd) {
-                    gDrawEnd = end;
-                    [[NSUserDefaults standardUserDefaults] setInteger:end forKey:kDrawEndKey];
-                }
-                gDrawWatchID = nil;
-            } else {
-                gDrawWatchCount = n;              // tiles played: keep watching from here
-            }
-        } else gDrawWatchID = nil;
-    }
-
-    // 2. an AI has the turn: put the tiles it can least use where it will draw
-    NSString *cur = nil;
-    void *client = rkCurrentClient(mgd, &cur);
-    if (client) cur = rkClientID(client);
-    if (!cur.length || [cur isEqualToString:gMyID]) return;
-    void **rack = NULL, **stack = NULL; int nRack = 0, nStack = 0;
-    void *key = f_string_new(cur.UTF8String);
-    void *list = key ? rkInvoke1(byPlayer, "get_Item", key) : NULL;
-    if (!list || !rkListItems(list, &rack, &nRack)) return;
-    if (!rkListItems(*(void **)((char *)mgd + oStack), &stack, &nStack) || nStack < 1 || nStack > 256) return;
-    int rc[NCOL][NNUM + 1], rj = 0; memset(rc, 0, sizeof rc);
-    for (int i = 0; i < nRack; i++) {
-        int c = 0, n0 = 0; bool j = false;
-        if (!rack[i] || !rkReadCardValue(rack[i], &c, &n0, &j)) return;
-        if (j) rj++; else if (c >= 0 && c < NCOL && n0 >= 0 && n0 < NNUM) rc[c][n0 + 1]++;
-    }
-    static int st[256][3];
-    for (int i = 0; i < nStack; i++) {
-        int c = 0, n0 = 0; bool j = false;
-        if (!stack[i] || !rkReadCardValue(stack[i], &c, &n0, &j)) return;
-        st[i][0] = c; st[i][1] = n0 + 1; st[i][2] = j;
-    }
-    int targets[2], nT = 0;
-    if (gDrawEnd != 2) targets[nT++] = 0;
-    if (gDrawEnd != 1 && nStack > 1) targets[nT++] = nStack - 1;
-    int pick[2];
-    const int nP = rkDrawPick((const int (*)[NNUM + 1])rc, rj, (const int (*)[3])st, nStack, nT, pick);
-    int moved = 0;
-    for (int k = 0; k < nP; k++) {
-        const int t = targets[k], q = pick[k];
-        const int useT = st[t][2] ? 1 << 20 : rkDrawUse((const int (*)[NNUM + 1])rc, rj, st[t][0], st[t][1]);
-        const int useQ = rkDrawUse((const int (*)[NNUM + 1])rc, rj, st[q][0], st[q][1]);
-        if (t == q || useT <= useQ) continue;               // already as good
-        void *tmp = stack[t]; stack[t] = stack[q]; stack[q] = tmp;
-        int sv[3]; memcpy(sv, st[t], sizeof sv); memcpy(st[t], st[q], sizeof sv); memcpy(st[q], sv, sizeof sv);
-        for (int r = k + 1; r < nP; r++) if (pick[r] == t) pick[r] = q;   // that tile moved
-        moved++;
-    }
-    const int frontID = *(int *)((char *)stack[0] + OFF.card_CardID);
-    const int backID = *(int *)((char *)stack[nStack - 1] + OFF.card_CardID);
-    if (moved || ![gDrawWatchID isEqualToString:cur] || frontID != gDrawFrontID || backID != gDrawBackID)
-        RKLOG(@"[draw] AI %@ (%d tiles): next draw front %d-%d, back %d-%d, end=%d, moved %d",
-              cur, nRack, st[0][0], st[0][1], st[nStack - 1][0], st[nStack - 1][1], gDrawEnd, moved);
-    if (![gDrawWatchID isEqualToString:cur]) { gDrawWatchID = cur; gDrawWatchCount = nRack; }
-    gDrawFrontID = frontID; gDrawBackID = backID;
-}
-
 static void rkLoadAutoTick(void) {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:kAutoTickKey];
     if (v >= kAutoTickMin && v <= kAutoTickMax) gAutoTick = v;
     gRobotMode = [[NSUserDefaults standardUserDefaults] boolForKey:kRobotKey];
     gRigDeck = [[NSUserDefaults standardUserDefaults] boolForKey:kRigKey];
-    gDrawRig = [[NSUserDefaults standardUserDefaults] boolForKey:kDrawKey];
+    gDefend = [[NSUserDefaults standardUserDefaults] boolForKey:kDefendKey];
 }
 
 // A floating control: tap to act, drag to move it out of the way.
@@ -3793,13 +3663,13 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gBtn setTitle:on ? @"👁 ON" : @"👁 손패" forState:UIControlStateNormal];
 }
 
-/* Hold AUTO for its settings: speed per tile, robot mode, deck rig. */
+/* Hold AUTO for its settings: speed per tile, robot mode, deck rig, block + shed. */
 + (void)holdAuto:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (gSpeedPanel) { [self hideSpeedPanel]; return; }
 
     UIView *root = gWin.rootViewController.view;
-    CGFloat w = 248, h = 218;
+    CGFloat w = 248, h = 246;
     CGRect b = root.bounds;
     CGFloat x = MIN(MAX(12, gAutoBtn.center.x - w / 2), b.size.width - w - 12);
     CGFloat y = MIN(gAutoBtn.frame.origin.y + gAutoBtn.frame.size.height + 8,
@@ -3857,21 +3727,30 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRigNoteLabel.minimumScaleFactor = 0.8;
     [p addSubview:gRigNoteLabel];
 
-    // AI draw rig: the same kind of checkbox, under the same bot-match check.
-    gDrawBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gDrawBtn.frame = CGRectMake(12, 154, w - 24, 26);
-    gDrawBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    gDrawBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
-    gDrawBtn.layer.cornerRadius = 6;
-    gDrawBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    gDrawBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
-    [gDrawBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [gDrawBtn addTarget:self action:@selector(toggleDraw)
+    // Block + shed: after my first meld, with the opponents' racks, stop an opponent
+    // from going out next turn (or shed points when nothing stops them). Bot matches
+    // only; the line under it says whether this match allows it.
+    gDefendBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gDefendBtn.frame = CGRectMake(12, 154, w - 24, 26);
+    gDefendBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    gDefendBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+    gDefendBtn.layer.cornerRadius = 6;
+    gDefendBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    gDefendBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
+    [gDefendBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [gDefendBtn addTarget:self action:@selector(toggleDefend)
         forControlEvents:UIControlEventTouchUpInside];
-    [p addSubview:gDrawBtn];
+    [p addSubview:gDefendBtn];
+
+    gDefendNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 182, w - 32, 30)];
+    gDefendNoteLabel.font = [UIFont systemFontOfSize:11];
+    gDefendNoteLabel.numberOfLines = 2;
+    gDefendNoteLabel.adjustsFontSizeToFitWidth = YES;
+    gDefendNoteLabel.minimumScaleFactor = 0.8;
+    [p addSubview:gDefendNoteLabel];
 
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(w - 74, 186, 62, 26);
+    close.frame = CGRectMake(w - 74, 214, 62, 26);
     [close setTitle:@"닫기" forState:UIControlStateNormal];
     [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     close.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -3887,6 +3766,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gPanelTimer invalidate];
     gPanelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
         [RKOverlay syncRigLine];
+        [RKOverlay syncDefendLine];
     }];
 }
 
@@ -3907,24 +3787,50 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gRobotBtn setTitle:gRobotMode ? @"☑ 로봇 (세트 통째로)" : @"☐ 로봇 (세트 통째로)"
                forState:UIControlStateNormal];
     [self syncRigLine];
+    [self syncDefendLine];
 }
 
-// The deck-rig and AI-draw checkboxes and the line under them. The checkbox looks dimmed while the
+// The block + shed checkbox and the line under it, like the rig's.
++ (void)syncDefendLine {
+    if (!gDefendBtn) return;
+    [gDefendBtn setTitle:gDefend ? @"☑ 막기+털기 (봇전, 상대 손패 사용)" : @"☐ 막기+털기 (봇전, 상대 손패 사용)"
+                forState:UIControlStateNormal];
+    const int code = rkDefendGate(NULL);
+    const BOOL ok = code == RK_GATE_OK;
+    gDefendBtn.alpha = ok ? 1.0 : 0.55;
+    NSString *why = [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?";
+    if (ok) {
+        gDefendNoteLabel.text = gDefend ? @"이 판에서 동작 (첫 등록 뒤, 뽑을 차례에)" : @"이 판에서 사용 가능";
+        gDefendNoteLabel.textColor = [UIColor systemGreenColor];
+    } else if (code == RK_GATE_NODATA) {
+        gDefendNoteLabel.text = @"대전 중이 아님 — 봇전에서만 동작";
+        gDefendNoteLabel.textColor = [UIColor lightGrayColor];
+    } else {
+        gDefendNoteLabel.text = [NSString stringWithFormat:@"이 판에서는 안 됨: %@ (AUTO는 그대로)", why];
+        gDefendNoteLabel.textColor = [UIColor systemOrangeColor];
+    }
+}
+
++ (void)toggleDefend {
+    gDefend = !gDefend;
+    [[NSUserDefaults standardUserDefaults] setBool:gDefend forKey:kDefendKey];
+    [self syncDefendLine];
+    [self toast:gDefend ? @"막기+털기 켬 — 봇전에서 첫 등록 뒤 적용" : @"막기+털기 끔"];
+}
+
+// The deck-rig checkbox and the line under it. The checkbox looks dimmed while the
 // bot-match check says the rig cannot apply here; the check itself is unchanged.
 + (void)syncRigLine {
     if (!gRigBtn) return;
-    [gRigBtn setTitle:gRigDeck ? @"☑ 덱조작 (봇전, 내 차례마다)" : @"☐ 덱조작 (봇전, 내 차례마다)"
+    [gRigBtn setTitle:gRigDeck ? @"☑ 덱조작 (봇전 시작 때)" : @"☐ 덱조작 (봇전 시작 때)"
              forState:UIControlStateNormal];
     const int code = rkBotGate(YES);
     const BOOL ok = code == RK_GATE_OK;
     gRigBtn.alpha = ok ? 1.0 : 0.55;
-    [gDrawBtn setTitle:gDrawRig ? @"☑ AI 드로우 조작 (봇전)" : @"☐ AI 드로우 조작 (봇전)"
-              forState:UIControlStateNormal];
-    gDrawBtn.alpha = ok ? 1.0 : 0.55;
     NSString *why = [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?";
     if (ok) {
-        gRigNoteLabel.text = gRigApplied ? @"이번 판에 적용 중 (다 낼 수 없는 차례에만 교체)"
-                           : gRigDeck   ? @"이 판에서 적용 가능 (AUTO가 내 차례마다 확인)"
+        gRigNoteLabel.text = gRigApplied ? @"이번 판에 적용됨"
+                           : gRigDeck   ? @"이 판에서 적용 가능 (AUTO가 판 시작 때 적용)"
                                         : @"이 판에서 사용 가능";
         gRigNoteLabel.textColor = [UIColor systemGreenColor];
     } else if (code == RK_GATE_NODATA) {
@@ -3945,15 +3851,8 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRobotBtn = nil;
     gRigBtn = nil;
     gRigNoteLabel = nil;
-    gDrawBtn = nil;
-}
-
-+ (void)toggleDraw {
-    gDrawRig = !gDrawRig;
-    gDrawWatchID = nil;
-    [[NSUserDefaults standardUserDefaults] setBool:gDrawRig forKey:kDrawKey];
-    [self syncRigLine];
-    [self toast:gDrawRig ? @"AI 드로우 조작 켬 — 봇전에서 AI 차례마다 적용" : @"AI 드로우 조작 끔"];
+    gDefendBtn = nil;
+    gDefendNoteLabel = nil;
 }
 
 + (void)toggleRig {
@@ -3961,7 +3860,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRigApplied = NO;
     [[NSUserDefaults standardUserDefaults] setBool:gRigDeck forKey:kRigKey];
     [self syncRigLine];
-    [self toast:gRigDeck ? @"덱조작 켬 — 봇전에서 내 차례마다 AUTO가 확인" : @"덱조작 끔"];
+    [self toast:gRigDeck ? @"덱조작 켬 — 봇전 시작 때 AUTO가 적용" : @"덱조작 끔"];
 }
 
 + (void)styleAuto:(BOOL)on {
@@ -4049,15 +3948,11 @@ static int rkMyRackCount(NSArray *tiles) {
             [self stopTurnMode:rkGateMsg(gate)];
         return;
     }
-    int mine = rkMyTurn();
-    // Deck rig, on each of my turns before AUTO decides: change my rack only when it
-    // cannot already go out (rkRigMaster). The rig has its own bot-match check.
-    if (mine != 1) gRigTurnDone = NO;
-    else if (gRigDeck && !gRigTurnDone && !gAutoTimer && gTurn.phase == RK_PH_IDLE) {
-        if (rkRigMaybe() > 0) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
+    if (gRigDeck && !gRigApplied && !gAutoTimer) {
+        rkRigMaybe();
+        if (gRigApplied) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
     }
-    // AI draw rig: on the AI's turns (and once more after, to see its draw).
-    if (mine == 0 || gDrawWatchID) rkDrawRigTick();
+    int mine = rkMyTurn();
     if (mine != gTurnLastMine) {
         if (mine < 0 || gTurnLastMine == -1)
             RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
@@ -4103,6 +3998,53 @@ static int rkMyRackCount(NSArray *tiles) {
     default:
         break;
     }
+}
+
+// Block + shed for a turn AUTO would draw. Returns the tiles to solve for the
+// chosen play (solveTiles less any kept-back kind of my rack), or nil to draw:
+// drawing is safe, the setting is off, the match is not provably a bot match, or
+// a rack cannot be read. gDefendExpect: the rack tiles that play puts down;
+// gDefendMsg: what to tell the player once it is placed.
++ (NSArray *)defendTiles:(NSArray *)tiles solveTiles:(NSArray *)solveTiles {
+    gDefendExpect = 0; gDefendMsg = nil;
+    int clients = -1;
+    int code = rkDefendGate(&clients);
+    if (code != RK_GATE_OK) {
+        RKLOG(@"[turn] defend off: %@", [NSString stringWithUTF8String:rkGateWhy(code)]);
+        return nil;
+    }
+    static int board[NCOL][NNUM + 1];
+    static RKDefHand me, opp[RK_DEF_MAX_OPP];
+    int bj = 0;
+    NSString *why = nil;
+    int nOpp = rkDefendRead(tiles, clients - 1, board, &bj, &me, opp, &why);
+    if (nOpp <= 0) {
+        RKLOG(@"[turn] defend off: %@", why ?: @"상대 없음");
+        return nil;
+    }
+    RKDefPick pk;
+    rkDefendChoose(board, bj, &me, opp, nOpp, RK_MIN_FIRST_MELD, &pk);
+    RKLOG(@"[turn] defend: opp=%d why=%d hold=%d played=%d points=%d", nOpp, pk.why, pk.hold,
+          pk.played, pk.points);
+    if (pk.kind != RK_DEF_PLAY || pk.played <= 0) {
+        if (pk.why == RK_DEF_WHY_NOPLAY) [self toast:@"AUTO 막기: 상대가 다음 차례에 끝낼 수 있음 — 낼 게 없어 뽑음"];
+        return nil;
+    }
+    if (pk.why == RK_DEF_WHY_OUT) return nil;                // AUTO's own solve handles going out
+    NSMutableArray *keep = [NSMutableArray arrayWithCapacity:solveTiles.count];
+    for (NSDictionary *t in solveTiles) {
+        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue] && pk.hold != RK_DEF_HOLD_NONE) {
+            const BOOL j = [t[@"j"] boolValue];
+            if (pk.hold == RK_DEF_HOLD_JOKER ? j
+                : (!j && [t[@"c"] intValue] * (NNUM + 1) + [t[@"n"] intValue] == pk.hold)) continue;
+        }
+        [keep addObject:t];
+    }
+    gDefendExpect = pk.played;
+    gDefendMsg = pk.why == RK_DEF_WHY_BLOCK
+        ? [NSString stringWithFormat:@"AUTO 막기: %d장 내서 상대 마무리를 막음", pk.played]
+        : [NSString stringWithFormat:@"AUTO 털기: 상대를 못 막음 — %d장(%d점) 내려놓음", pk.played, pk.points];
+    return keep;
 }
 
 // My turn has settled: solve, then place or draw.
@@ -4152,14 +4094,7 @@ static int rkMyRackCount(NSArray *tiles) {
                  rkRackTilesPlaced(res, 0) == rkMyRackCount(tiles) &&
                  rkResultPoints(res) >= RK_MIN_FIRST_MELD;
     if (goOut) meldTiles = rkMyRackCount(tiles);
-    // The game's last round: play the most tiles, not the fewest. Before the first
-    // meld that is the whole-rack solve when it reaches 30 points.
-    const char *finalWhy = "no";
-    const int finalRound = rkFinalRound(&finalWhy);
-    BOOL finalMax = pending && !goOut && finalRound && st == RK_SOLVE_OK &&
-                    rkRackTilesPlaced(res, 0) > 0 && rkResultPoints(res) >= RK_MIN_FIRST_MELD;
-    if (finalMax) meldTiles = rkRackTilesPlaced(res, 0);
-    if (pending && !goOut && !finalMax) {
+    if (pending && !goOut) {
         int rk[NCOL][NNUM + 1]; int jr = 0;
         memset(rk, 0, sizeof(rk));
         for (int i = 0; i < nRec; i++) {
@@ -4179,14 +4114,31 @@ static int rkMyRackCount(NSArray *tiles) {
     int rackTotal = rkMyRackCount(tiles);
     int placed = st == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : 0;
     int points = rkResultPoints(res);
-    int choice = rkTurnChoiceFinal(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD, finalRound);
-    RKLOG(@"[turn] decide: firstMeld=%d final=%d(%s) meldTiles=%d placed=%d/%d points=%d -> %s", fm,
-          finalRound, finalWhy, meldTiles, placed, rackTotal, points,
-          choice == RK_TURN_DRAW ? "draw" : pending ? "play (first meld)"
-          : placed < rackTotal ? "play (last round, most tiles)" : "play (all tiles)");
-    if (choice == RK_TURN_PLAY && finalRound && placed < rackTotal)
-        [self toast:[NSString stringWithFormat:@"AUTO: 마지막 라운드 — 낼 수 있는 %d/%d장을 냄",
-                     placed, rackTotal]];
+    int choice = rkTurnChoice(placed, rackTotal, pending, points, RK_MIN_FIRST_MELD);
+    RKLOG(@"[turn] decide: firstMeld=%d meldTiles=%d placed=%d/%d points=%d -> %s", fm, meldTiles,
+          placed, rackTotal, points,
+          choice == RK_TURN_DRAW ? "draw" : pending ? "play (first meld)" : "play (all tiles)");
+    // Block + shed (RK_DEFEND_CORE), after my first meld, when AUTO would draw. Any
+    // doubt (setting off, not a bot match, a rack it cannot read) leaves the draw.
+    if (choice == RK_TURN_DRAW && !pending && gDefend && st == RK_SOLVE_OK && rackTotal > 0) {
+        NSArray *defTiles = [self defendTiles:tiles solveTiles:solveTiles];
+        if (defTiles) {
+            RKSolveStatus dst = rkSolveGathered(defTiles, YES, res, &rec, &nRec);
+            if (dst == RK_SOLVE_OK && rkRackTilesPlaced(res, boardJokers) == gDefendExpect) {
+                RKLOG(@"[turn] defend: play %d tiles", gDefendExpect);
+                if (gDefendMsg) [self toast:gDefendMsg];
+                if ([self placeTiles:tiles solveTiles:defTiles res:res rec:rec count:nRec]) {
+                    rkTurnRunStarted(&gTurn);
+                } else {
+                    rkTurnGiveUp(&gTurn);
+                }
+                return;
+            }
+            // The re-solve did not give the move that was checked: draw as before.
+            RKLOG(@"[turn] defend: re-solve gave %d tiles, expected %d — drawing",
+                  dst == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : -1, gDefendExpect);
+        }
+    }
     if (choice == RK_TURN_DRAW) {
         if (pending)
             [self toast:@"AUTO: 첫 등록 30점을 못 만듦 — 한 장 뽑음"];
