@@ -39,8 +39,8 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   down this turn. Otherwise it draws a tile. It does nothing on other players' turns, or while it cannot tell whose
   turn it is. If a set could not be finished it does not confirm — the turn is
   left to you. Tap again to switch it off. **Hold** AUTO for its settings: the
-  pace (0.1–1.0 s per tile, applies mid-run), robot mode, and the deck rig, all
-  remembered.
+  pace (0.1–1.0 s per tile, applies mid-run), robot mode, the deck rig, and
+  block + shed, all remembered.
 
 - **덱조작** (a checkbox in AUTO's settings; bot matches only) — at the start of
   a bot match, with AUTO on,
@@ -51,6 +51,17 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   it is or who the master is. The checkbox can be ticked any time; the line under
   it says whether the current match allows the rig and, if not, why (it looks
   dimmed while the bot-match check says no).
+
+- **막기+털기** (a checkbox in AUTO's settings, off by default; bot matches only) —
+  after your first meld, on a turn where AUTO would draw, it looks at the
+  opponents' racks: if one of them could go out on the board as you leave it, AUTO
+  plays the move that stops every opponent with the fewest of your tiles (block);
+  if nothing stops them, it puts down the move worth the most points so the loss
+  costs less (shed). Otherwise it draws as before. It never plays tiles to set up
+  an opponent's move. It runs only when the deck rig's strict bot-match check
+  passes (this device holds the master copy, you are the only person, every
+  opponent is the game's AI, the result does not count toward scores); anything
+  unread, including an opponent's first-meld state, leaves AUTO as it was.
 
 The 👁 and AUTO buttons are draggable — they float over a live board, so wherever they
 default to will sometimes be exactly where you need to reach.
@@ -66,6 +77,7 @@ default to will sometimes be exactly where you need to reach.
 | `tests/auto_core_test.c` | Host test for AUTO's placement core (the `RK_AUTO_CORE` region; run line in the file) |
 | `tests/first_meld_test.c` | Host test for the fewest-tiles first meld (`rk_first_meld_min`), with a brute-force cross-check |
 | `tests/bot_core_test.c` | Host test for the bot-match gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
+| `tests/defend_core_test.c` | Host test for AUTO's block + shed (`RK_DEFEND_CORE`; run line in the file) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |
 
 ## Build (Theos, rootless)

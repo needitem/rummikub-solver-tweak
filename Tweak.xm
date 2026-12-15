@@ -1926,6 +1926,169 @@ static const char *rkGateWhy(int code) {
 }
 // RK_GATE_CORE_END
 
+// RK_DEFEND_CORE_BEGIN
+// AUTO "block + shed" (막기+털기), bot matches only. After my first meld AUTO
+// normally draws unless it can go out. With the opponents' racks known, it first
+// asks whether drawing hands an opponent the game: can any opponent go out on the
+// board exactly as I leave it?
+//   - no: draw, as AUTO does now;
+//   - yes: play the move that stops every opponent from going out with the fewest
+//     of my tiles (block); when no move stops them, play the move that puts down
+//     the most points, so a loss costs less (shed).
+// Candidate moves: draw, the most I can put down, and the most I can put down
+// with one tile kind (or my jokers) kept back. No luring: nothing here plays tiles
+// to set up an opponent's move, because bots that do not play what was expected
+// made that lose in simulation. The check looks one move ahead only, at each
+// opponent's next turn on my board.
+//
+// It reads the opponents' racks, so it runs only when rkDefendGateDecide passes,
+// the same strict check as the deck rig: the match is me against the game's AI on
+// this device, nothing unread. When it fails, AUTO plays as before.
+
+// Same verdicts as the rig's check (RK_GATE_CORE): anything unread keeps it off.
+static int rkDefendGateDecide(const RKGateIn *g) {
+    if (!g || !g->readable) return RK_GATE_NODATA;
+    if (g->playersType != g->singleValue) return RK_GATE_NOTSINGLE;
+    if (g->humans != 1) return RK_GATE_HUMANS;
+    if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
+    if (g->competition != 0) return RK_GATE_COMPETITION;
+    if (g->offline != 1 && g->soloRoom != 1) return RK_GATE_ONLINE;
+    if (g->master != 1) return RK_GATE_NOTMASTER;
+    if (g->affectsScore != 0) return RK_GATE_SCORE;
+    return RK_GATE_OK;
+}
+
+enum { RK_DEF_MAX_OPP = 3 };
+typedef struct { int r[NCOL][NNUM + 1]; int j; int melded; } RKDefHand;
+
+static int rkDefCount(const RKDefHand *h, int withJokers) {
+    int n = withJokers ? h->j : 0;
+    for (int c = 0; c < NCOL; c++) for (int k = 1; k <= NNUM; k++) n += h->r[c][k];
+    return n;
+}
+
+// Every tile in a result's sets, as a board.
+static void rkDefResBoard(const RKResult *r, int b[NCOL][NNUM + 1], int *bj) {
+    memset(b, 0, sizeof(int) * NCOL * (NNUM + 1)); *bj = 0;
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++)
+        for (int q = 0; q < r->sets[s].n && q < NNUM; q++) {
+            const RKTile *t = &r->sets[s].t[q];
+            if (t->joker) (*bj)++;
+            else if (t->color >= 0 && t->color < NCOL && t->num >= 1 && t->num <= NNUM) b[t->color][t->num]++;
+        }
+}
+
+// Can h put down its whole rack on board (b, bj) in one turn? Before its first
+// meld it may not use the board: the rack alone must form sets worth minMeld+.
+static int rkDefCanGoOut(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *h, int minMeld) {
+    static RKResult r;
+    if (rkDefCount(h, 1) == 0) return 1;
+    int brd[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
+    memcpy(rack, h->r, sizeof rack);
+    if (h->melded) memcpy(brd, b, sizeof brd); else { memset(brd, 0, sizeof brd); bj = 0; }
+    int placed = rk_solve_ex(brd, rack, bj + h->j, 0, &r);   // every joker must go down
+    if (placed < 0 || placed != rkDefCount(h, 0)) return 0;
+    return h->melded || rkResultPoints(&r) >= minMeld;
+}
+
+static int rkDefAnyOut(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *opp, int nOpp, int minMeld) {
+    for (int i = 0; i < nOpp; i++) if (rkDefCanGoOut(b, bj, &opp[i], minMeld)) return 1;
+    return 0;
+}
+
+enum { RK_DEF_DRAW = 0, RK_DEF_PLAY = 1 };
+enum { RK_DEF_WHY_SAFE = 0,     // drawing is safe (AUTO as before)
+       RK_DEF_WHY_OUT,          // I go out
+       RK_DEF_WHY_BLOCK,        // a play that stops every opponent
+       RK_DEF_WHY_SHED,         // nothing stops them: shed the most points
+       RK_DEF_WHY_NOPLAY };     // an opponent goes out, and I have nothing to play
+enum { RK_DEF_HOLD_NONE = -1, RK_DEF_HOLD_JOKER = NCOL * (NNUM + 1) };
+typedef struct {
+    int kind;      // RK_DEF_DRAW / RK_DEF_PLAY
+    int why;       // RK_DEF_WHY_*
+    int hold;      // kept back: RK_DEF_HOLD_NONE, RK_DEF_HOLD_JOKER, or c * (NNUM + 1) + n
+    int played;    // my rack tiles put down, jokers included
+    int points;    // their penalty value: numbers, 30 per joker
+} RKDefPick;
+
+// The most `me` can put down using only its tiles minus the kept-back kind.
+// Returns tiles played (0: nothing), fills the board after it and the points shed.
+static int rkDefPlay(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *me, int hold,
+                     int nb[NCOL][NNUM + 1], int *nbj, int *pts, RKDefHand *left) {
+    static RKResult r;
+    int brd[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
+    memcpy(brd, b, sizeof brd); memcpy(rack, me->r, sizeof rack);
+    int rj = me->j;
+    if (hold == RK_DEF_HOLD_JOKER) rj = 0;
+    else if (hold >= 0) rack[hold / (NNUM + 1)][hold % (NNUM + 1)] = 0;
+    if (rk_solve_ex(brd, rack, bj, rj, &r) < 0) return 0;
+    rkDefResBoard(&r, nb, nbj);
+    *left = *me; *pts = 0;
+    int played = 0;
+    for (int c = 0; c < NCOL; c++) for (int k = 1; k <= NNUM; k++) {
+        int d = nb[c][k] - b[c][k];
+        if (d < 0 || d > me->r[c][k]) return 0;              // not a play from my rack
+        left->r[c][k] -= d; played += d; *pts += d * k;
+    }
+    int dj = *nbj - bj;
+    if (dj < 0 || dj > me->j) return 0;
+    left->j -= dj; played += dj; *pts += 30 * dj;
+    return played;
+}
+
+// Decide my turn after my first meld. b/bj: the board; me: my rack (melded);
+// opp: the opponents' racks and whether each has made its first meld.
+static void rkDefendChoose(const int b[NCOL][NNUM + 1], int bj, const RKDefHand *me,
+                           const RKDefHand *opp, int nOpp, int minMeld, RKDefPick *out) {
+    out->kind = RK_DEF_DRAW; out->why = RK_DEF_WHY_SAFE; out->hold = RK_DEF_HOLD_NONE;
+    out->played = 0; out->points = 0;
+    if (nOpp < 0) nOpp = 0;
+    if (nOpp > RK_DEF_MAX_OPP) nOpp = RK_DEF_MAX_OPP;
+    static int nb[NCOL][NNUM + 1];
+    int nbj, pts;
+    RKDefHand left;
+    if (rkDefCanGoOut(b, bj, me, minMeld)) {
+        int n = rkDefPlay(b, bj, me, RK_DEF_HOLD_NONE, nb, &nbj, &pts, &left);
+        out->kind = RK_DEF_PLAY; out->why = RK_DEF_WHY_OUT; out->played = n; out->points = pts;
+        return;
+    }
+    if (!rkDefAnyOut(b, bj, opp, nOpp, minMeld)) return;     // drawing is safe
+    // Candidates: everything, then each kind kept back (duplicates of an earlier
+    // rack left over are skipped).
+    static RKDefHand seen[NCOL * NNUM + 2];
+    int nSeen = 0;
+    int bestBlock = -2, blockN = 0, blockP = 0;
+    int bestShed = -2, shedN = 0, shedP = -1;
+    for (int hold = RK_DEF_HOLD_NONE; hold <= RK_DEF_HOLD_JOKER; hold++) {
+        if (hold >= 0 && hold < RK_DEF_HOLD_JOKER) {
+            int c = hold / (NNUM + 1), k = hold % (NNUM + 1);
+            if (k < 1 || !me->r[c][k]) continue;
+        }
+        if (hold == RK_DEF_HOLD_JOKER && !me->j) continue;
+        int n = rkDefPlay(b, bj, me, hold, nb, &nbj, &pts, &left);
+        if (n <= 0) continue;
+        int dup = 0;
+        for (int i = 0; i < nSeen && !dup; i++)
+            dup = seen[i].j == left.j && !memcmp(seen[i].r, left.r, sizeof left.r);
+        if (dup) continue;
+        if (nSeen < (int)(sizeof seen / sizeof seen[0])) seen[nSeen++] = left;
+        if (!rkDefAnyOut(nb, nbj, opp, nOpp, minMeld)) {
+            if (bestBlock == -2 || n < blockN) { bestBlock = hold; blockN = n; blockP = pts; }
+        } else if (pts > shedP) {
+            bestShed = hold; shedN = n; shedP = pts;
+        }
+    }
+    out->kind = RK_DEF_PLAY;
+    if (bestBlock != -2) {
+        out->why = RK_DEF_WHY_BLOCK; out->hold = bestBlock; out->played = blockN; out->points = blockP;
+    } else if (bestShed != -2) {
+        out->why = RK_DEF_WHY_SHED; out->hold = bestShed; out->played = shedN; out->points = shedP;
+    } else {
+        out->kind = RK_DEF_DRAW; out->why = RK_DEF_WHY_NOPLAY;
+    }
+}
+// RK_DEFEND_CORE_END
+
 // RK_RIG_CORE_BEGIN
 // Deck rig plan: 14 tiles for my opening hand that form four runs of 4, 4, 3 and 3
 // tiles in four different colours (so the whole hand can go down on the first
@@ -2876,6 +3039,89 @@ static int rkBotGate(BOOL forRig) {
     return code;
 }
 
+// Block + shed's check (rkDefendGateDecide), cached for a second like rkBotGate.
+// It needs the master/score facts too, so it reads as the rig does. clients: the
+// match's client count from the same read (-1 unread).
+static int rkDefendGate(int *clients) {
+    static double sAt = -1e9;
+    static int sCode = RK_GATE_NODATA, sClients = -1;
+    double now = CFAbsoluteTimeGetCurrent();
+    if (now - sAt >= 1.0) {
+        RKGateIn g = rkBotGateRead(YES);
+        int code = rkDefendGateDecide(&g);
+        if (code != sCode || sAt < 0)
+            RKLOG(@"[gate] defend: %@", [NSString stringWithUTF8String:rkGateWhy(code)]);
+        sAt = now; sCode = code; sClients = g.clients;
+    }
+    if (clients) *clients = sClients;
+    return sCode;
+}
+
+// FirstMeldPlaced of the client with this player id: 1 placed, 0 not yet, -1 unread.
+static int rkClientFirstMeld(NSString *cid) {
+    static size_t sOff = 0; static BOOL sTried = NO;
+    if (!sTried) {
+        sTried = YES;
+        void *cls = f_class_from_name(gAsmImg, "", "RmkbGameClient");
+        const RKFieldSpec fs[] = { {"FirstMeldPlaced", &sOff}, {NULL, NULL} };
+        if (rkResolveFields(cls, fs) != 1) sOff = 0;
+    }
+    if (!sOff || !cid.length || !f_string_new) return -1;
+    void *gd = rkGameData();
+    void *s = gd ? f_string_new(cid.UTF8String) : NULL;
+    void *client = s ? rkInvoke1(gd, "ClientByID", s) : NULL;
+    if (!client) return -1;
+    NSString *got = rkClientID(client);
+    if (![got isEqualToString:cid]) return -1;             // not the client asked for
+    return *(bool *)((char *)client + sOff) ? 1 : 0;
+}
+
+// The board, my rack and each opponent's rack from the gathered tiles, for block +
+// shed. Returns the number of opponents, or -1 when anything does not add up (a
+// face off the grid, an opponent whose first meld cannot be read, more owners than
+// the match has opponents, an empty rack); the caller then plays plain AUTO.
+static int rkDefendRead(NSArray<NSDictionary *> *tiles, int expectOpp,
+                        int board[NCOL][NNUM + 1], int *bj, RKDefHand *me, RKDefHand *opp,
+                        NSString **why) {
+    memset(board, 0, sizeof(int) * NCOL * (NNUM + 1)); *bj = 0;
+    memset(me, 0, sizeof *me); me->melded = 1;
+    NSMutableArray<NSString *> *owners = [NSMutableArray array];
+    for (NSDictionary *t in tiles) {
+        const int loc = [t[@"loc"] intValue];
+        const BOOL j = [t[@"j"] boolValue], mine = [t[@"mine"] boolValue];
+        const int c = [t[@"c"] intValue], n = [t[@"n"] intValue];
+        if (loc != 1 && loc != 2) continue;
+        if (!j && (c < 0 || c >= NCOL || n < 1 || n > NNUM)) { *why = @"타일 값 이상"; return -1; }
+        RKDefHand *h = NULL;
+        if (loc == 2) {
+            if (j) (*bj)++; else board[c][n]++;
+            continue;
+        }
+        if (mine) h = me;
+        else {
+            NSString *o = t[@"owner"];
+            if (![o isKindOfClass:[NSString class]] || !o.length) { *why = @"상대 타일 주인 모름"; return -1; }
+            NSUInteger k = [owners indexOfObject:o];
+            if (k == NSNotFound) {
+                if ((int)owners.count >= RK_DEF_MAX_OPP) { *why = @"상대가 너무 많음"; return -1; }
+                k = owners.count;
+                [owners addObject:o];
+                memset(&opp[k], 0, sizeof opp[k]);
+            }
+            h = &opp[k];
+        }
+        if (j) h->j++; else h->r[c][n]++;
+    }
+    if ((int)owners.count != expectOpp) { *why = @"상대 손패를 다 못 읽음"; return -1; }
+    for (int i = 0; i < (int)owners.count; i++) {
+        if (rkDefCount(&opp[i], 1) == 0) { *why = @"상대 손패가 비어 있음"; return -1; }
+        int fm = rkClientFirstMeld(owners[i]);
+        if (fm < 0) { *why = @"상대 첫 등록 여부를 못 읽음"; return -1; }
+        opp[i].melded = fm;
+    }
+    return (int)owners.count;
+}
+
 static NSString *rkGateMsg(int code) {
     return [NSString stringWithFormat:@"봇전에서만 동작 — %@",
             [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?"];
@@ -3027,6 +3273,13 @@ static BOOL gRigDeck = NO;
 static NSString * const kRigKey = @"rk_rig";
 static UIButton *gRigBtn = nil;     // the deck-rig checkbox in AUTO's settings panel
 static UILabel *gRigNoteLabel = nil; // under it: whether the rig can apply here, and why not
+// AUTO block + shed (RK_DEFEND_CORE): off unless ticked; runs only in a bot match.
+static BOOL gDefend = NO;
+static NSString * const kDefendKey = @"rk_defend";
+static UIButton *gDefendBtn = nil;     // its checkbox in AUTO's settings panel
+static UILabel *gDefendNoteLabel = nil; // under it: whether it can run here, and why not
+static int gDefendExpect = 0;           // rack tiles the chosen block/shed play puts down
+static NSString *gDefendMsg = nil;      // its toast
 static NSTimer *gPanelTimer = nil;   // refreshes that line while the panel is open
 
 static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
@@ -3231,6 +3484,7 @@ static void rkLoadAutoTick(void) {
     if (v >= kAutoTickMin && v <= kAutoTickMax) gAutoTick = v;
     gRobotMode = [[NSUserDefaults standardUserDefaults] boolForKey:kRobotKey];
     gRigDeck = [[NSUserDefaults standardUserDefaults] boolForKey:kRigKey];
+    gDefend = [[NSUserDefaults standardUserDefaults] boolForKey:kDefendKey];
 }
 
 // A floating control: tap to act, drag to move it out of the way.
@@ -3409,13 +3663,13 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gBtn setTitle:on ? @"👁 ON" : @"👁 손패" forState:UIControlStateNormal];
 }
 
-/* Hold AUTO for its settings: speed per tile, robot mode, deck rig. */
+/* Hold AUTO for its settings: speed per tile, robot mode, deck rig, block + shed. */
 + (void)holdAuto:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (gSpeedPanel) { [self hideSpeedPanel]; return; }
 
     UIView *root = gWin.rootViewController.view;
-    CGFloat w = 248, h = 186;
+    CGFloat w = 248, h = 246;
     CGRect b = root.bounds;
     CGFloat x = MIN(MAX(12, gAutoBtn.center.x - w / 2), b.size.width - w - 12);
     CGFloat y = MIN(gAutoBtn.frame.origin.y + gAutoBtn.frame.size.height + 8,
@@ -3473,8 +3727,30 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRigNoteLabel.minimumScaleFactor = 0.8;
     [p addSubview:gRigNoteLabel];
 
+    // Block + shed: after my first meld, with the opponents' racks, stop an opponent
+    // from going out next turn (or shed points when nothing stops them). Bot matches
+    // only; the line under it says whether this match allows it.
+    gDefendBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gDefendBtn.frame = CGRectMake(12, 154, w - 24, 26);
+    gDefendBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    gDefendBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+    gDefendBtn.layer.cornerRadius = 6;
+    gDefendBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    gDefendBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
+    [gDefendBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [gDefendBtn addTarget:self action:@selector(toggleDefend)
+        forControlEvents:UIControlEventTouchUpInside];
+    [p addSubview:gDefendBtn];
+
+    gDefendNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 182, w - 32, 30)];
+    gDefendNoteLabel.font = [UIFont systemFontOfSize:11];
+    gDefendNoteLabel.numberOfLines = 2;
+    gDefendNoteLabel.adjustsFontSizeToFitWidth = YES;
+    gDefendNoteLabel.minimumScaleFactor = 0.8;
+    [p addSubview:gDefendNoteLabel];
+
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(w - 74, 154, 62, 26);
+    close.frame = CGRectMake(w - 74, 214, 62, 26);
     [close setTitle:@"닫기" forState:UIControlStateNormal];
     [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     close.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -3490,6 +3766,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gPanelTimer invalidate];
     gPanelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
         [RKOverlay syncRigLine];
+        [RKOverlay syncDefendLine];
     }];
 }
 
@@ -3510,6 +3787,35 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gRobotBtn setTitle:gRobotMode ? @"☑ 로봇 (세트 통째로)" : @"☐ 로봇 (세트 통째로)"
                forState:UIControlStateNormal];
     [self syncRigLine];
+    [self syncDefendLine];
+}
+
+// The block + shed checkbox and the line under it, like the rig's.
++ (void)syncDefendLine {
+    if (!gDefendBtn) return;
+    [gDefendBtn setTitle:gDefend ? @"☑ 막기+털기 (봇전, 상대 손패 사용)" : @"☐ 막기+털기 (봇전, 상대 손패 사용)"
+                forState:UIControlStateNormal];
+    const int code = rkDefendGate(NULL);
+    const BOOL ok = code == RK_GATE_OK;
+    gDefendBtn.alpha = ok ? 1.0 : 0.55;
+    NSString *why = [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?";
+    if (ok) {
+        gDefendNoteLabel.text = gDefend ? @"이 판에서 동작 (첫 등록 뒤, 뽑을 차례에)" : @"이 판에서 사용 가능";
+        gDefendNoteLabel.textColor = [UIColor systemGreenColor];
+    } else if (code == RK_GATE_NODATA) {
+        gDefendNoteLabel.text = @"대전 중이 아님 — 봇전에서만 동작";
+        gDefendNoteLabel.textColor = [UIColor lightGrayColor];
+    } else {
+        gDefendNoteLabel.text = [NSString stringWithFormat:@"이 판에서는 안 됨: %@ (AUTO는 그대로)", why];
+        gDefendNoteLabel.textColor = [UIColor systemOrangeColor];
+    }
+}
+
++ (void)toggleDefend {
+    gDefend = !gDefend;
+    [[NSUserDefaults standardUserDefaults] setBool:gDefend forKey:kDefendKey];
+    [self syncDefendLine];
+    [self toast:gDefend ? @"막기+털기 켬 — 봇전에서 첫 등록 뒤 적용" : @"막기+털기 끔"];
 }
 
 // The deck-rig checkbox and the line under it. The checkbox looks dimmed while the
@@ -3545,6 +3851,8 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRobotBtn = nil;
     gRigBtn = nil;
     gRigNoteLabel = nil;
+    gDefendBtn = nil;
+    gDefendNoteLabel = nil;
 }
 
 + (void)toggleRig {
@@ -3692,6 +4000,53 @@ static int rkMyRackCount(NSArray *tiles) {
     }
 }
 
+// Block + shed for a turn AUTO would draw. Returns the tiles to solve for the
+// chosen play (solveTiles less any kept-back kind of my rack), or nil to draw:
+// drawing is safe, the setting is off, the match is not provably a bot match, or
+// a rack cannot be read. gDefendExpect: the rack tiles that play puts down;
+// gDefendMsg: what to tell the player once it is placed.
++ (NSArray *)defendTiles:(NSArray *)tiles solveTiles:(NSArray *)solveTiles {
+    gDefendExpect = 0; gDefendMsg = nil;
+    int clients = -1;
+    int code = rkDefendGate(&clients);
+    if (code != RK_GATE_OK) {
+        RKLOG(@"[turn] defend off: %@", [NSString stringWithUTF8String:rkGateWhy(code)]);
+        return nil;
+    }
+    static int board[NCOL][NNUM + 1];
+    static RKDefHand me, opp[RK_DEF_MAX_OPP];
+    int bj = 0;
+    NSString *why = nil;
+    int nOpp = rkDefendRead(tiles, clients - 1, board, &bj, &me, opp, &why);
+    if (nOpp <= 0) {
+        RKLOG(@"[turn] defend off: %@", why ?: @"상대 없음");
+        return nil;
+    }
+    RKDefPick pk;
+    rkDefendChoose(board, bj, &me, opp, nOpp, RK_MIN_FIRST_MELD, &pk);
+    RKLOG(@"[turn] defend: opp=%d why=%d hold=%d played=%d points=%d", nOpp, pk.why, pk.hold,
+          pk.played, pk.points);
+    if (pk.kind != RK_DEF_PLAY || pk.played <= 0) {
+        if (pk.why == RK_DEF_WHY_NOPLAY) [self toast:@"AUTO 막기: 상대가 다음 차례에 끝낼 수 있음 — 낼 게 없어 뽑음"];
+        return nil;
+    }
+    if (pk.why == RK_DEF_WHY_OUT) return nil;                // AUTO's own solve handles going out
+    NSMutableArray *keep = [NSMutableArray arrayWithCapacity:solveTiles.count];
+    for (NSDictionary *t in solveTiles) {
+        if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue] && pk.hold != RK_DEF_HOLD_NONE) {
+            const BOOL j = [t[@"j"] boolValue];
+            if (pk.hold == RK_DEF_HOLD_JOKER ? j
+                : (!j && [t[@"c"] intValue] * (NNUM + 1) + [t[@"n"] intValue] == pk.hold)) continue;
+        }
+        [keep addObject:t];
+    }
+    gDefendExpect = pk.played;
+    gDefendMsg = pk.why == RK_DEF_WHY_BLOCK
+        ? [NSString stringWithFormat:@"AUTO 막기: %d장 내서 상대 마무리를 막음", pk.played]
+        : [NSString stringWithFormat:@"AUTO 털기: 상대를 못 막음 — %d장(%d점) 내려놓음", pk.played, pk.points];
+    return keep;
+}
+
 // My turn has settled: solve, then place or draw.
 + (void)playOrDraw:(NSArray *)tiles {
     if (!tiles.count) {
@@ -3763,6 +4118,27 @@ static int rkMyRackCount(NSArray *tiles) {
     RKLOG(@"[turn] decide: firstMeld=%d meldTiles=%d placed=%d/%d points=%d -> %s", fm, meldTiles,
           placed, rackTotal, points,
           choice == RK_TURN_DRAW ? "draw" : pending ? "play (first meld)" : "play (all tiles)");
+    // Block + shed (RK_DEFEND_CORE), after my first meld, when AUTO would draw. Any
+    // doubt (setting off, not a bot match, a rack it cannot read) leaves the draw.
+    if (choice == RK_TURN_DRAW && !pending && gDefend && st == RK_SOLVE_OK && rackTotal > 0) {
+        NSArray *defTiles = [self defendTiles:tiles solveTiles:solveTiles];
+        if (defTiles) {
+            RKSolveStatus dst = rkSolveGathered(defTiles, YES, res, &rec, &nRec);
+            if (dst == RK_SOLVE_OK && rkRackTilesPlaced(res, boardJokers) == gDefendExpect) {
+                RKLOG(@"[turn] defend: play %d tiles", gDefendExpect);
+                if (gDefendMsg) [self toast:gDefendMsg];
+                if ([self placeTiles:tiles solveTiles:defTiles res:res rec:rec count:nRec]) {
+                    rkTurnRunStarted(&gTurn);
+                } else {
+                    rkTurnGiveUp(&gTurn);
+                }
+                return;
+            }
+            // The re-solve did not give the move that was checked: draw as before.
+            RKLOG(@"[turn] defend: re-solve gave %d tiles, expected %d — drawing",
+                  dst == RK_SOLVE_OK ? rkRackTilesPlaced(res, boardJokers) : -1, gDefendExpect);
+        }
+    }
     if (choice == RK_TURN_DRAW) {
         if (pending)
             [self toast:@"AUTO: 첫 등록 30점을 못 만듦 — 한 장 뽑음"];
