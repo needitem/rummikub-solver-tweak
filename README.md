@@ -78,6 +78,7 @@ default to will sometimes be exactly where you need to reach.
 | `tests/first_meld_test.c` | Host test for the fewest-tiles first meld (`rk_first_meld_min`), with a brute-force cross-check |
 | `tests/bot_core_test.c` | Host test for the bot-match gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
 | `tests/defend_core_test.c` | Host test for AUTO's block + shed (`RK_DEFEND_CORE`; run line in the file) |
+| `tests/joker_go_out_test.c` | Regression test: AUTO goes out when the rack fits only with every rack joker placed (`RK_MATCH_CORE`, `RK_TURN_CORE`) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |
 
 ## Build (Theos, rootless)
