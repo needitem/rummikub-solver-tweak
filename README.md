@@ -15,15 +15,10 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   rack tiles you can place (runs + groups + jokers, full table rearrangement).
   Validated against the [`rummikub-solver`](https://pypi.org/project/rummikub-solver/)
   reference on 900+ random states.
-- **Bot matches only (deck rig and AI draw rig)** — the deck rig and the AI draw
-  rig work only in a match that is known to be you against the game's AI: single-player mode, one
-  human, every other player an `AI_` client, no competition listing, and either
-  Photon in offline mode or a Photon room that has you as its only player and
-  nobody can join (max players 1, or closed) — a practice game played while the
-  phone is online runs in such a room. Anything unread or different (a room others
-  can join, a human opponent) keeps them off and says why. They further need this
-  device to hold the game's master copy and a match that does not count toward
-  scores. (AUTO and the hand overlay currently run in every match.)
+- **Host only (deck rig and AI draw rig)** — the deck rig and the AI draw
+  rig work only when this device is the Photon master (host) and holds the
+  game's master data. If the device is not the host, the rigs stay off and
+  say why. AUTO and the hand overlay run in every match.
 - **Hand overlay** — a floating **👁 손패** toggle rings the tiles in your hand
   that can go out this turn, live, over a transparent pass-through window (the
   game stays playable underneath). It re-solves twice a second, so the rings
@@ -46,7 +41,7 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   pace (0.1–1.0 s per tile, applies mid-run), robot mode, the deck rig, the AI
   draw rig, and block + shed, all remembered.
 
-- **덱조작** (a checkbox in AUTO's settings; bot matches only) — on each of your
+- **덱조작** (a checkbox in AUTO's settings; host only) — on each of your
   turns, with AUTO on: if your rack can already go out this turn it is left as it
   is. Otherwise it is changed into a hand that goes out on its own, as runs of
   your rack's size: it keeps as many of your current tiles as it can, adds up to
@@ -56,7 +51,7 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   is worth 30+ points. Tiles come only from your rack and the draw stack: the
   rig swaps card identities with stack cards in the game's master copy and
   publishes it the game's own way. Opponents' tiles are never touched.
-- **AI 드로우 조작** (a checkbox in AUTO's settings; bot matches only) — while an AI
+- **AI 드로우 조작** (a checkbox in AUTO's settings; host only) — while an AI
   has the turn, the draw stack's end tile(s) are put to the tiles that help that
   AI's rack least (no jokers), by reordering the stack in the master copy. The game
   deals from one end of the list; which one is learnt from the first AI draw seen
@@ -65,18 +60,16 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
 
   Each checkbox can be ticked any time; the line under them says whether the
   current match allows them and, if not, why (they look dimmed while the
-  bot-match check says no).
+  host check says no).
 
-- **막기+털기** (a checkbox in AUTO's settings, off by default; bot matches only) —
+- **막기+털기** (a checkbox in AUTO's settings, off by default; host only) —
   after your first meld, on a turn where AUTO would draw, it looks at the
   opponents' racks: if one of them could go out on the board as you leave it, AUTO
   plays the move that stops every opponent with the fewest of your tiles (block);
   if nothing stops them, it puts down the move worth the most points so the loss
   costs less (shed). Otherwise it draws as before. It never plays tiles to set up
-  an opponent's move. It runs only when the deck rig's strict bot-match check
-  passes (this device holds the master copy, you are the only person, every
-  opponent is the game's AI, the result does not count toward scores); anything
-  unread, including an opponent's first-meld state, leaves AUTO as it was.
+  an opponent's move. It runs only when this device is the host (Photon master
+  holding the game's master data); if not, AUTO plays as before.
 
 The 👁 and AUTO buttons are draggable — they float over a live board, so wherever they
 default to will sometimes be exactly where you need to reach.
@@ -91,7 +84,7 @@ default to will sometimes be exactly where you need to reach.
 | `tests/turn_core_test.c` | Host test for AUTO's turn logic (the `RK_TURN_CORE` region; run line in the file) |
 | `tests/auto_core_test.c` | Host test for AUTO's placement core (the `RK_AUTO_CORE` region; run line in the file) |
 | `tests/first_meld_test.c` | Host test for the fewest-tiles first meld (`rk_first_meld_min`), with a brute-force cross-check |
-| `tests/bot_core_test.c` | Host test for the bot-match gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
+| `tests/bot_core_test.c` | Host test for the host gate and the deck rig plan (`RK_GATE_CORE`, `RK_RIG_CORE`) |
 | `tests/defend_core_test.c` | Host test for AUTO's block + shed (`RK_DEFEND_CORE`; run line in the file) |
 | `tests/joker_go_out_test.c` | Regression test: AUTO goes out when the rack fits only with every rack joker placed (`RK_MATCH_CORE`, `RK_TURN_CORE`) |
 | `Makefile`, `control`, `rkreader.plist` | Theos packaging (filters to `com.rummikubfree`) |

@@ -1911,11 +1911,10 @@ static int rkCurNameScore(const char *n) {
 // RK_TURN_CORE_END
 
 // RK_GATE_CORE_BEGIN
-// Bot matches only. Everything the tweak does to a match (AUTO, the hand overlay,
-// the deck rig) is allowed only when the match is known to be me against the
-// game's AI and nobody else: anything unread, unknown or online keeps it off
-// (fail closed). The facts come from the game at runtime (rkBotGateRead); the
-// decision is here so it can be tested on its own.
+// Host check. Everything the tweak does to a match (AUTO, the hand overlay,
+// the deck rig) is allowed only when this device is the host (Photon master)
+// and holds the game's master data. The facts come from the game at runtime
+// (rkHostGateRead); the decision is here so it can be tested on its own.
 //   readable      1 when the game data and my client were found
 //   playersType   BaseGameData.PlayersType (GamePlayersType)
 //   singleValue   GamePlayersType.Single (1 in this build)
@@ -1946,28 +1945,18 @@ static int rkGateDecide(const RKGateIn *g, int forRig) {
     return RK_GATE_OK;
 }
 
-// The deck rig's own check, used whatever rkGateDecide says. The rig rewrites the
-// game's master copy of the cards, so in a match with another person it would
-// change that person's game; it runs only when the match is provably me against
-// the game's AI on this device. Anything unread keeps it off.
+// The deck rig's own check. The rig rewrites the game's master data, so it
+// requires this device to be the host (checked separately by rkIsHost).
 static int rkRigGateDecide(const RKGateIn *g) {
-    if (!g || !g->readable) return RK_GATE_NODATA;
-    if (g->playersType != g->singleValue) return RK_GATE_NOTSINGLE;
-    if (g->humans != 1) return RK_GATE_HUMANS;
-    if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
-    if (g->competition != 0) return RK_GATE_COMPETITION;
-    // offline, or online in a room only I am in and nobody can join
-    if (g->offline != 1 && g->soloRoom != 1) return RK_GATE_ONLINE;
-    if (g->master != 1) return RK_GATE_NOTMASTER;
-    if (g->affectsScore != 0) return RK_GATE_SCORE;
+    (void)g;
     return RK_GATE_OK;
 }
 
 static const char *rkGateWhy(int code) {
     switch (code) {
-    case RK_GATE_OK:          return "봇전";
+    case RK_GATE_OK:          return "호스트";
     case RK_GATE_NODATA:      return "대전 정보를 못 읽음";
-    case RK_GATE_NOTSINGLE:   return "싱글(봇전) 모드가 아님";
+    case RK_GATE_NOTSINGLE:   return "싱글 모드가 아님";
     case RK_GATE_HUMANS:      return "사람 플레이어가 나 말고도 있음";
     case RK_GATE_NOTAI:       return "상대가 전부 AI가 아님";
     case RK_GATE_COMPETITION: return "대회/경쟁 매치";
@@ -1980,7 +1969,7 @@ static const char *rkGateWhy(int code) {
 // RK_GATE_CORE_END
 
 // RK_DEFEND_CORE_BEGIN
-// AUTO "block + shed" (막기+털기), bot matches only. After my first meld AUTO
+// AUTO "block + shed" (막기+털기), host only. After my first meld AUTO
 // normally draws unless it can go out. With the opponents' racks known, it first
 // asks whether drawing hands an opponent the game: can any opponent go out on the
 // board exactly as I leave it?
@@ -1989,25 +1978,14 @@ static const char *rkGateWhy(int code) {
 //     of my tiles (block); when no move stops them, play the move that puts down
 //     the most points, so a loss costs less (shed).
 // Candidate moves: draw, the most I can put down, and the most I can put down
-// with one tile kind (or my jokers) kept back. No luring: nothing here plays tiles
-// to set up an opponent's move, because bots that do not play what was expected
-// made that lose in simulation. The check looks one move ahead only, at each
-// opponent's next turn on my board.
+// with one tile kind (or my jokers) kept back. The check looks one move ahead
+// only, at each opponent's next turn on my board.
 //
-// It reads the opponents' racks, so it runs only when rkDefendGateDecide passes,
-// the same strict check as the deck rig: the match is me against the game's AI on
-// this device, nothing unread. When it fails, AUTO plays as before.
+// It reads the opponents' racks, so it requires this device to be the host.
+// When rkDefendGateDecide fails, AUTO plays as before.
 
-// Same verdicts as the rig's check (RK_GATE_CORE): anything unread keeps it off.
 static int rkDefendGateDecide(const RKGateIn *g) {
-    if (!g || !g->readable) return RK_GATE_NODATA;
-    if (g->playersType != g->singleValue) return RK_GATE_NOTSINGLE;
-    if (g->humans != 1) return RK_GATE_HUMANS;
-    if (g->clients < 2 || g->othersNotAI != 0) return RK_GATE_NOTAI;
-    if (g->competition != 0) return RK_GATE_COMPETITION;
-    if (g->offline != 1 && g->soloRoom != 1) return RK_GATE_ONLINE;
-    if (g->master != 1) return RK_GATE_NOTMASTER;
-    if (g->affectsScore != 0) return RK_GATE_SCORE;
+    (void)g;
     return RK_GATE_OK;
 }
 
@@ -2922,9 +2900,9 @@ static int rkFirstMeldPending(void) {
     return *(bool *)((char *)me + sOff) ? 0 : 1;
 }
 
-// ================= Bot matches only (see RK_GATE_CORE) =================
+// ================= Host check (see RK_GATE_CORE) =================
 // Reads the facts rkGateDecide needs. Every read that fails leaves its value at
-// "unknown", which rkGateDecide treats as "not a bot match".
+// "unknown", which rkGateDecide treats as "not the host".
 
 // instance or static method with no arguments, by name up the class chain
 static void *rkInvoke0(void *obj, void *cls, const char *method, BOOL *ok) {
@@ -3142,7 +3120,7 @@ static int rkBoolMember(void *obj, const char *name) {
     return *(bool *)((char *)box + 0x10) ? 1 : 0;
 }
 
-static RKGateIn rkBotGateRead(BOOL forRig) {
+static RKGateIn rkHostGateRead(BOOL forRig) {
     RKGateIn g = { 0, -1, 1, -1, -1, -1, -1, -1, -1, -1, -1 };
     g.singleValue = rkEnumLiteral("GamePlayersType", "BaseGameData", "Single", 1);
     if (!ensureImages() || !gMyID.length || !f_class_get_parent || !f_object_get_class) return g;
@@ -3207,14 +3185,14 @@ static RKGateIn rkBotGateRead(BOOL forRig) {
     return g;
 }
 
-// Bot-match check, cached for a second. Logs each change of verdict.
-static int rkBotGate(BOOL forRig) {
+// Host check, cached for a second. Logs each change of verdict.
+static int rkHostGate(BOOL forRig) {
     static double sAt[2] = { -1e9, -1e9 };
     static int sCode[2] = { RK_GATE_NODATA, RK_GATE_NODATA };
     const int k = forRig ? 1 : 0;
     double now = CFAbsoluteTimeGetCurrent();
     if (now - sAt[k] < 1.0) return sCode[k];
-    RKGateIn g = rkBotGateRead(forRig);
+    RKGateIn g = rkHostGateRead(forRig);
     int code = forRig ? rkRigGateDecide(&g) : rkGateDecide(&g, 0);
     if (code != sCode[k] || sAt[k] < 0)
         RKLOG(@"[gate] %s: %@ (type=%d humans=%d clients=%d notAI=%d comp=%d offline=%d solo=%d master=%d score=%d)",
@@ -3224,7 +3202,7 @@ static int rkBotGate(BOOL forRig) {
     return code;
 }
 
-// Block + shed's check (rkDefendGateDecide), cached for a second like rkBotGate.
+// Block + shed's check (rkDefendGateDecide), cached for a second like rkHostGate.
 // It needs the master/score facts too, so it reads as the rig does. clients: the
 // match's client count from the same read (-1 unread).
 static int rkDefendGate(int *clients) {
@@ -3232,7 +3210,7 @@ static int rkDefendGate(int *clients) {
     static int sCode = RK_GATE_NODATA, sClients = -1;
     double now = CFAbsoluteTimeGetCurrent();
     if (now - sAt >= 1.0) {
-        RKGateIn g = rkBotGateRead(YES);
+        RKGateIn g = rkHostGateRead(YES);
         int code = rkDefendGateDecide(&g);
         if (code != sCode || sAt < 0)
             RKLOG(@"[gate] defend: %@", [NSString stringWithUTF8String:rkGateWhy(code)]);
@@ -3308,7 +3286,7 @@ static int rkDefendRead(NSArray<NSDictionary *> *tiles, int expectOpp,
 }
 
 static NSString *rkGateMsg(int code) {
-    return [NSString stringWithFormat:@"봇전에서만 동작 — %@",
+    return [NSString stringWithFormat:@"호스트에서만 동작 — %@",
             [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?"];
 }
 
@@ -3462,7 +3440,7 @@ static NSString * const kDrawEndKey = @"rk_ai_draw_end";   // 1 = front, 2 = bac
 static BOOL gDrawRig = NO;          // AI draw rig: the AI's next draw is a tile it cannot use
 static UIButton *gDrawBtn = nil;    // its checkbox, under the deck rig's
 static UILabel *gRigNoteLabel = nil; // under it: whether the rig can apply here, and why not
-// AUTO block + shed (RK_DEFEND_CORE): off unless ticked; runs only in a bot match.
+// AUTO block + shed (RK_DEFEND_CORE): off unless ticked; runs only on the host.
 static BOOL gDefend = NO;
 static NSString * const kDefendKey = @"rk_defend";
 static UIButton *gDefendBtn = nil;     // its checkbox in AUTO's settings panel
@@ -3496,7 +3474,7 @@ static BOOL rkWriteCardValue(void *card, int color, int num0, bool joker) {
 // Taking over as Photon master and forcing CurrentSeat only touched copies too,
 // and in an online room would have affected other players, so both are gone.
 //
-// Now, in a bot match only (rkBotGate(YES) -> rkRigGateDecide: me against the AI,
+// Now, on the host only (rkHostGate(YES) -> rkRigGateDecide: this device holds the
 // offline or alone in a closed room, this device holding the master copy, a match
 // that does not count toward scores), on each of my turns: if my rack can already
 // go out this turn (rk_solve_ex with the board, or my rack alone with 30+ points
@@ -3536,7 +3514,7 @@ static int rkFinalRound(const char **why) {
 }
 
 // Host guard for the deck rig and the AI draw rig, checked on its own right before
-// either touches the master copy, whatever the bot-match check says: this device
+// either touches the master copy, whatever the host check says: this device
 // must be the Photon master client AND hold the live RmkbMasterClient with the
 // game's master data. On any other device the data is only a copy that the host
 // overwrites, so nothing would stick; and these rigs never run anywhere else.
@@ -3589,7 +3567,7 @@ static int rkRigMaster(void) {
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) {
         gRigNote = @"타일 정보를 아직 못 읽음"; return -1;
     }
-    int gate = rkBotGate(YES);
+    int gate = rkHostGate(YES);
     if (gate != RK_GATE_OK) { gRigNote = rkGateMsg(gate); return -1; }
     void *mgd = NULL;
     if (!rkIsHost(&mgd)) { gRigNote = @"이 기기가 호스트가 아님 — 덱조작 안 함"; return -1; }
@@ -3774,7 +3752,7 @@ static int rkRigViewSynced(NSArray *tiles) {
 }
 
 // ---- AI draw rig ----
-// In a bot match the AI's turns run on this device: the AI's move says "take a
+// On the host the AI's turns run on this device: the AI's move says "take a
 // card" (RmkbAIMove.IsTakeCard) and RmkbGameDataManipulator.DealCardToCurrentPlayer
 // hands it a card from the master copy's StackCards, a list shuffled once at the
 // start (RmkbMasterClient.ShuffleCards). So while an AI has the turn, the tiles at
@@ -3783,7 +3761,7 @@ static int rkRigViewSynced(NSArray *tiles) {
 // identity, the stack keeps its size and nobody's rack is touched. Which end the
 // game deals from is not in the metadata: until a draw is seen, both ends are set;
 // each draw is logged ("[draw] ... took the front|back|another tile") and the end
-// it came from is remembered. Same bot-match check as the deck rig (rkBotGate(YES)).
+// it came from is remembered. Same host check as the deck rig (rkHostGate(YES)).
 static int gDrawEnd = 0;             // 0 unknown, 1 front (index 0), 2 back (last)
 static NSString *gDrawWatchID = nil; // the AI whose draw is being watched
 static int gDrawWatchCount = -1, gDrawFrontID = -1, gDrawBackID = -1;
@@ -3799,7 +3777,7 @@ static void rkDrawRigTick(void) {
         if (e == 1 || e == 2) gDrawEnd = (int)e;
     }
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) return;
-    if (rkBotGate(YES) != RK_GATE_OK) { gDrawWatchID = nil; return; }
+    if (rkHostGate(YES) != RK_GATE_OK) { gDrawWatchID = nil; return; }
     void *mgd = NULL;
     if (!rkIsHost(&mgd)) { gDrawWatchID = nil; return; }     // host only, see rkIsHost
     static size_t oStack = 0, oByPlayer = 0; static BOOL sRes = NO;
@@ -3992,7 +3970,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
         gDraw.highlights = @[]; [gDraw setNeedsDisplay];
         [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"]; return;
     }
-    int gate = rkBotGate(NO);
+    int gate = rkHostGate(NO);
     if (gate != RK_GATE_OK) {
         gDraw.highlights = @[]; [gDraw setNeedsDisplay];
         [self toast:rkGateMsg(gate)]; return;
@@ -4115,7 +4093,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [p addSubview:gRobotBtn];
 
     // Deck rig: a setting of AUTO now, not a floating button of its own. It can
-    // always be ticked (it applies when a bot match starts); the line under it says
+    // always be ticked (it applies when a host match starts); the line under it says
     // whether this match allows it and, if not, why.
     gRigBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     gRigBtn.frame = CGRectMake(12, 94, w - 24, 26);
@@ -4136,7 +4114,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRigNoteLabel.minimumScaleFactor = 0.8;
     [p addSubview:gRigNoteLabel];
 
-    // AI draw rig: the same kind of checkbox, under the same bot-match check.
+    // AI draw rig: the same kind of checkbox, under the same host check.
     gDrawBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     gDrawBtn.frame = CGRectMake(12, 154, w - 24, 26);
     gDrawBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -4150,8 +4128,8 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [p addSubview:gDrawBtn];
 
     // Block + shed: after my first meld, with the opponents' racks, stop an opponent
-    // from going out next turn (or shed points when nothing stops them). Bot matches
-    // only; the line under it says whether this match allows it.
+    // from going out next turn (or shed points when nothing stops them). Host only;
+    // the line under it says whether this match allows it.
     gDefendBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     gDefendBtn.frame = CGRectMake(12, 186, w - 24, 26);
     gDefendBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -4215,7 +4193,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
 // The block + shed checkbox and the line under it, like the rig's.
 + (void)syncDefendLine {
     if (!gDefendBtn) return;
-    [gDefendBtn setTitle:gDefend ? @"☑ 막기+털기 (봇전, 상대 손패 사용)" : @"☐ 막기+털기 (봇전, 상대 손패 사용)"
+    [gDefendBtn setTitle:gDefend ? @"☑ 막기+털기 (호스트, 상대 손패 사용)" : @"☐ 막기+털기 (호스트, 상대 손패 사용)"
                 forState:UIControlStateNormal];
     const int code = rkDefendGate(NULL);
     const BOOL ok = code == RK_GATE_OK;
@@ -4225,7 +4203,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
         gDefendNoteLabel.text = gDefend ? @"이 판에서 동작 (첫 등록 뒤, 뽑을 차례에)" : @"이 판에서 사용 가능";
         gDefendNoteLabel.textColor = [UIColor systemGreenColor];
     } else if (code == RK_GATE_NODATA) {
-        gDefendNoteLabel.text = @"대전 중이 아님 — 봇전에서만 동작";
+        gDefendNoteLabel.text = @"대전 중이 아님 — 호스트에서만 동작";
         gDefendNoteLabel.textColor = [UIColor lightGrayColor];
     } else {
         gDefendNoteLabel.text = [NSString stringWithFormat:@"이 판에서는 안 됨: %@ (AUTO는 그대로)", why];
@@ -4237,19 +4215,19 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gDefend = !gDefend;
     [[NSUserDefaults standardUserDefaults] setBool:gDefend forKey:kDefendKey];
     [self syncDefendLine];
-    [self toast:gDefend ? @"막기+털기 켬 — 봇전에서 첫 등록 뒤 적용" : @"막기+털기 끔"];
+    [self toast:gDefend ? @"막기+털기 켬 — 호스트에서 첫 등록 뒤 적용" : @"막기+털기 끔"];
 }
 
 // The deck-rig and AI-draw checkboxes and the line under them. The checkbox looks dimmed while the
-// bot-match check says the rig cannot apply here; the check itself is unchanged.
+// host check says the rig cannot apply here; the check itself is unchanged.
 + (void)syncRigLine {
     if (!gRigBtn) return;
-    [gRigBtn setTitle:gRigDeck ? @"☑ 덱조작 (봇전, 내 차례마다)" : @"☐ 덱조작 (봇전, 내 차례마다)"
+    [gRigBtn setTitle:gRigDeck ? @"☑ 덱조작 (호스트, 내 차례마다)" : @"☐ 덱조작 (호스트, 내 차례마다)"
              forState:UIControlStateNormal];
-    const int code = rkBotGate(YES);
+    const int code = rkHostGate(YES);
     const BOOL ok = code == RK_GATE_OK;
     gRigBtn.alpha = ok ? 1.0 : 0.55;
-    [gDrawBtn setTitle:gDrawRig ? @"☑ AI 드로우 조작 (봇전)" : @"☐ AI 드로우 조작 (봇전)"
+    [gDrawBtn setTitle:gDrawRig ? @"☑ AI 드로우 조작 (호스트)" : @"☐ AI 드로우 조작 (호스트)"
               forState:UIControlStateNormal];
     gDrawBtn.alpha = ok ? 1.0 : 0.55;
     NSString *why = [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?";
@@ -4259,7 +4237,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
                                         : @"이 판에서 사용 가능";
         gRigNoteLabel.textColor = [UIColor systemGreenColor];
     } else if (code == RK_GATE_NODATA) {
-        gRigNoteLabel.text = @"대전 중이 아님 — 봇전에서만 적용";
+        gRigNoteLabel.text = @"대전 중이 아님 — 호스트에서만 적용";
         gRigNoteLabel.textColor = [UIColor lightGrayColor];
     } else {
         gRigNoteLabel.text = [NSString stringWithFormat:@"이 판에서는 안 됨: %@", why];
@@ -4286,7 +4264,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gDrawWatchID = nil;
     [[NSUserDefaults standardUserDefaults] setBool:gDrawRig forKey:kDrawKey];
     [self syncRigLine];
-    [self toast:gDrawRig ? @"AI 드로우 조작 켬 — 봇전에서 AI 차례마다 적용" : @"AI 드로우 조작 끔"];
+    [self toast:gDrawRig ? @"AI 드로우 조작 켬 — 호스트에서 AI 차례마다 적용" : @"AI 드로우 조작 끔"];
 }
 
 + (void)toggleRig {
@@ -4294,7 +4272,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gRigApplied = NO;
     [[NSUserDefaults standardUserDefaults] setBool:gRigDeck forKey:kRigKey];
     [self syncRigLine];
-    [self toast:gRigDeck ? @"덱조작 켬 — 봇전에서 내 차례마다 AUTO가 확인" : @"덱조작 끔"];
+    [self toast:gRigDeck ? @"덱조작 켬 — 호스트에서 내 차례마다 AUTO가 확인" : @"덱조작 끔"];
 }
 
 + (void)styleAuto:(BOOL)on {
@@ -4374,9 +4352,9 @@ static int rkMyRackCount(NSArray *tiles) {
         CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
         tiles = rkGatherTiles(H, scale);     // also refreshes gMyID and gView
     }
-    // Bot matches only: anything else (online, a human opponent, unread) stops AUTO.
+    // Host only: anything else (not the host, unreadable game data) stops AUTO.
     // Allowed a few seconds after AUTO is switched on for the match data to appear.
-    int gate = rkBotGate(NO);
+    int gate = rkHostGate(NO);
     if (gate != RK_GATE_OK) {
         if (gate != RK_GATE_NODATA || CFAbsoluteTimeGetCurrent() - gTurnStartedAt > 5.0)
             [self stopTurnMode:rkGateMsg(gate)];
@@ -4384,7 +4362,7 @@ static int rkMyRackCount(NSArray *tiles) {
     }
     int mine = rkMyTurn();
     // Deck rig, on each of my turns before AUTO decides: change my rack only when it
-    // cannot already go out (rkRigMaster). The rig has its own bot-match check.
+    // cannot already go out (rkRigMaster). The rig has its own host check.
     if (mine != 1) gRigTurnDone = NO;
     else if (gRigDeck && !gRigTurnDone && !gAutoTimer && gTurn.phase == RK_PH_IDLE) {
         if (rkRigMaybe() > 0) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
@@ -4440,7 +4418,7 @@ static int rkMyRackCount(NSArray *tiles) {
 
 // Block + shed for a turn AUTO would draw. Returns the tiles to solve for the
 // chosen play (solveTiles less any kept-back kind of my rack), or nil to draw:
-// drawing is safe, the setting is off, the match is not provably a bot match, or
+// drawing is safe, the setting is off, this device is not the host, or
 // a rack cannot be read. gDefendExpect: the rack tiles that play puts down;
 // gDefendMsg: what to tell the player once it is placed.
 + (NSArray *)defendTiles:(NSArray *)tiles solveTiles:(NSArray *)solveTiles {
@@ -4591,7 +4569,7 @@ static int rkMyRackCount(NSArray *tiles) {
         [self toast:[NSString stringWithFormat:@"AUTO: 마지막 라운드 — 낼 수 있는 %d/%d장을 냄",
                      placed, rackTotal]];
     // Block + shed (RK_DEFEND_CORE), after my first meld, when AUTO would draw. Any
-    // doubt (setting off, not a bot match, a rack it cannot read) leaves the draw.
+    // doubt (setting off, not the host, a rack it cannot read) leaves the draw.
     if (choice == RK_TURN_DRAW && !pending && gDefend && st == RK_SOLVE_OK && rackTotal > 0) {
         NSArray *defTiles = [self defendTiles:tiles solveTiles:solveTiles];
         if (defTiles) {

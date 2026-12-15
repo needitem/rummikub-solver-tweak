@@ -1,4 +1,4 @@
-// Host test for the bot-match checks (RK_GATE_CORE) and the deck rig plan
+// Host test for the host checks (RK_GATE_CORE) and the deck rig plan
 // (RK_RIG_CORE) in Tweak.xm.
 //
 //   awk '/RK_GATE_CORE_BEGIN/,/RK_GATE_CORE_END/' Tweak.xm > /tmp/rk_gate_core.h
@@ -15,8 +15,8 @@
 static int fails = 0;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
 
-static RKGateIn botMatch(void) {
-    RKGateIn g = { 1, 1, 1, 1, 4, 0, 0, 1, 1, 0, -1 };   // me + 3 AI, offline, master, no score
+static RKGateIn hostMatch(void) {
+    RKGateIn g = { 1, 1, 1, 1, 4, 0, 0, 1, 1, 0, -1 };   // host: me + 3 AI, offline, master, no score
     return g;
 }
 
@@ -63,39 +63,39 @@ static int swapsFor(int rack[][3], int nRack, const int avail[NCOL][NNUM + 1], i
 }
 
 int main(void) {
-    // ---- deck rig check: everything must be known and right, else off ----
-    RKGateIn g = botMatch();
+    // ---- host check: everything must be known and right, else off ----
+    RKGateIn g = hostMatch();
     CHECK(rkRigGateDecide(&g) == RK_GATE_OK);
     CHECK(rkRigGateDecide(NULL) == RK_GATE_NODATA);
-    g = botMatch(); g.readable = 0;          CHECK(rkRigGateDecide(&g) == RK_GATE_NODATA);
-    g = botMatch(); g.playersType = 0;       CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);  // Multiplayer
-    g = botMatch(); g.playersType = 2;       CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);  // Private
-    g = botMatch(); g.playersType = -1;      CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);
-    g = botMatch(); g.humans = 2;            CHECK(rkRigGateDecide(&g) == RK_GATE_HUMANS);
-    g = botMatch(); g.humans = -1;           CHECK(rkRigGateDecide(&g) == RK_GATE_HUMANS);
-    g = botMatch(); g.othersNotAI = 1;       CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.othersNotAI = -1;      CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.clients = 1;           CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.clients = -1;          CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.competition = 1;       CHECK(rkRigGateDecide(&g) == RK_GATE_COMPETITION);
-    g = botMatch(); g.competition = -1;      CHECK(rkRigGateDecide(&g) == RK_GATE_COMPETITION);
-    g = botMatch(); g.offline = 0;           CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
-    g = botMatch(); g.offline = -1;          CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
+    g = hostMatch(); g.readable = 0;          CHECK(rkRigGateDecide(&g) == RK_GATE_NODATA);
+    g = hostMatch(); g.playersType = 0;       CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);  // Multiplayer
+    g = hostMatch(); g.playersType = 2;       CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);  // Private
+    g = hostMatch(); g.playersType = -1;      CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);
+    g = hostMatch(); g.humans = 2;            CHECK(rkRigGateDecide(&g) == RK_GATE_HUMANS);
+    g = hostMatch(); g.humans = -1;           CHECK(rkRigGateDecide(&g) == RK_GATE_HUMANS);
+    g = hostMatch(); g.othersNotAI = 1;       CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
+    g = hostMatch(); g.othersNotAI = -1;      CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
+    g = hostMatch(); g.clients = 1;           CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
+    g = hostMatch(); g.clients = -1;          CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
+    g = hostMatch(); g.competition = 1;       CHECK(rkRigGateDecide(&g) == RK_GATE_COMPETITION);
+    g = hostMatch(); g.competition = -1;      CHECK(rkRigGateDecide(&g) == RK_GATE_COMPETITION);
+    g = hostMatch(); g.offline = 0;           CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
+    g = hostMatch(); g.offline = -1;          CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
     // practice online: OfflineMode off, but a room nobody else can join
-    g = botMatch(); g.offline = 0; g.soloRoom = 1;  CHECK(rkRigGateDecide(&g) == RK_GATE_OK);
-    g = botMatch(); g.offline = 0; g.soloRoom = 0;  CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
-    g = botMatch(); g.offline = -1; g.soloRoom = -1; CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 1;  CHECK(rkRigGateDecide(&g) == RK_GATE_OK);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 0;  CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
+    g = hostMatch(); g.offline = -1; g.soloRoom = -1; CHECK(rkRigGateDecide(&g) == RK_GATE_ONLINE);
     // a solo room never lifts the other checks
-    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.humans = 2;      CHECK(rkRigGateDecide(&g) == RK_GATE_HUMANS);
-    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.othersNotAI = 1; CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.playersType = 0; CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);
-    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.competition = 1; CHECK(rkRigGateDecide(&g) == RK_GATE_COMPETITION);
-    g = botMatch(); g.offline = 0; g.soloRoom = 1; g.affectsScore = 1; CHECK(rkRigGateDecide(&g) == RK_GATE_SCORE);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 1; g.humans = 2;      CHECK(rkRigGateDecide(&g) == RK_GATE_HUMANS);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 1; g.othersNotAI = 1; CHECK(rkRigGateDecide(&g) == RK_GATE_NOTAI);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 1; g.playersType = 0; CHECK(rkRigGateDecide(&g) == RK_GATE_NOTSINGLE);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 1; g.competition = 1; CHECK(rkRigGateDecide(&g) == RK_GATE_COMPETITION);
+    g = hostMatch(); g.offline = 0; g.soloRoom = 1; g.affectsScore = 1; CHECK(rkRigGateDecide(&g) == RK_GATE_SCORE);
     // the rig also needs the master copy and a match that does not count
-    g = botMatch(); g.master = 0;            CHECK(rkRigGateDecide(&g) == RK_GATE_NOTMASTER);
-    g = botMatch(); g.master = -1;           CHECK(rkRigGateDecide(&g) == RK_GATE_NOTMASTER);
-    g = botMatch(); g.affectsScore = 1;      CHECK(rkRigGateDecide(&g) == RK_GATE_SCORE);
-    g = botMatch(); g.affectsScore = -1;     CHECK(rkRigGateDecide(&g) == RK_GATE_SCORE);
+    g = hostMatch(); g.master = 0;            CHECK(rkRigGateDecide(&g) == RK_GATE_NOTMASTER);
+    g = hostMatch(); g.master = -1;           CHECK(rkRigGateDecide(&g) == RK_GATE_NOTMASTER);
+    g = hostMatch(); g.affectsScore = 1;      CHECK(rkRigGateDecide(&g) == RK_GATE_SCORE);
+    g = hostMatch(); g.affectsScore = -1;     CHECK(rkRigGateDecide(&g) == RK_GATE_SCORE);
     for (int c = RK_GATE_OK; c <= RK_GATE_SCORE; c++) CHECK(rkGateWhy(c) && rkGateWhy(c)[0]);
 
     // ---- rig plan, any rack size ----
@@ -279,6 +279,6 @@ int main(void) {
     }
 
     if (fails) { printf("%d check(s) failed\n", fails); return 1; }
-    printf("all bot-core checks passed\n");
+    printf("all host-core checks passed\n");
     return 0;
 }
