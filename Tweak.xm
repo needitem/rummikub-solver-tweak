@@ -3881,7 +3881,6 @@ static int gDrawWatchCount = -1, gDrawFrontID = -1, gDrawBackID = -1;
 static double gDrawLastTry = -1e9;
 
 static void rkDrawRigTick(void) {
-    if (!gDrawRig) return;
     const double now = CFAbsoluteTimeGetCurrent();
     if (now - gDrawLastTry < 0.5) return;
     gDrawLastTry = now;
@@ -4180,41 +4179,81 @@ static CGFloat rkRackPitch(NSArray *tiles) {
                   forState:UIControlStateNormal];
 }
 
-// Instant Win: rig deck + auto play all tiles at once
+// Instant Win: one-shot action. Rig deck + place all tiles, once.
+// Not a persistent mode — fires once then the button returns to normal.
+// If not my turn, waits via a timer and fires when it becomes my turn.
+static NSTimer *gWinTimer = nil;
+
 + (void)winTap {
-    if (gWinMode) { [self stopWinMode:@"WIN 중지"]; return; }
+    if (gWinTimer) { [self cancelWin:@"⚡ WIN 취소"]; return; }
     ensureHooksMainThread();
-    // If not host, try to take master first
+    // Take master if needed
     if (rkPhotonFlag("get_IsMasterClient") != 1) {
         int r = rkTakeMaster();
-        if (r == 1) {
-            [self toast:@"⚡ 호스트 탈취 성공 — WIN 시작"];
-        } else {
-            [self toast:@"⚡ 호스트 탈취 시도 중 — WIN 대기"];
-        }
+        if (r != 1) [self toast:@"⚡ 호스트 탈취 시도 중…"];
     }
-    gWinMode = YES;
+    [self styleWin:YES];
+    // Try immediately; if not my turn, poll until it is.
+    if ([self winExecute]) return;
+    [self toast:@"⚡ 내 차례를 기다리는 중…"];
+    gWinTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        // Retry master takeover while waiting
+        if (rkPhotonFlag("get_IsMasterClient") != 1) rkTakeMaster();
+        if ([RKOverlay winExecute]) return;
+        // Timeout after 120s
+        if (CFAbsoluteTimeGetCurrent() - gTurnStartedAt > 120.0)
+            [RKOverlay cancelWin:@"⚡ WIN 시간 초과"];
+    }];
+    gTurnStartedAt = CFAbsoluteTimeGetCurrent();
+}
+
+// Execute the win sequence. Returns YES if it fired (or failed conclusively).
++ (BOOL)winExecute {
+    int mine = rkMyTurn();
+    if (mine != 1) return NO;
+    // 1. Rig the deck
     gRigDeck = YES;
-    gDrawRig = YES;
     gRigApplied = NO;
+    gRigTurnDone = NO;
+    int r = rkRigMaster();
+    if (r < 0) {
+        [self cancelWin:[NSString stringWithFormat:@"⚡ 덱 조작 실패: %@", gRigNote ?: @"?"]];
+        return YES;
+    }
+    if (r > 0) {
+        gRigApplied = YES;
+        [self toast:@"⚡ 덱 조작 완료 — 배치 중…"];
+    } else {
+        [self toast:@"⚡ 이미 전부 낼 수 있음 — 배치 중…"];
+    }
+    // 2. Start AUTO to place all tiles (one-shot: will stop after this turn)
+    gWinMode = YES;
     gTurnMode = YES;
     gTurnStartedAt = CFAbsoluteTimeGetCurrent();
     memset(&gTurn, 0, sizeof(gTurn));
     gTurnLastMine = -2;
-    [self styleWin:YES];
     [self styleAuto:YES];
-    if (rkPhotonFlag("get_IsMasterClient") == 1)
-        [self toast:@"⚡ WIN 모드 — 덱 조작 + 자동 전부 내기"];
+    [gWinTimer invalidate]; gWinTimer = nil;
     [gTurnTimer invalidate];
     gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
         [RKOverlay turnTick];
     }];
     [self turnTick];
+    return YES;
+}
+
++ (void)cancelWin:(NSString *)why {
+    [gWinTimer invalidate]; gWinTimer = nil;
+    gRigDeck = NO;
+    gWinMode = NO;
+    [self styleWin:NO];
+    if (why) [self toast:why];
 }
 
 + (void)stopWinMode:(NSString *)why {
     gWinMode = NO;
     gRigDeck = NO;
+    [gWinTimer invalidate]; gWinTimer = nil;
     [self stopTurnMode:why];
     [self styleWin:NO];
 }
@@ -4367,31 +4406,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [self toast:gDefend ? @"막기+털기 켬 — 호스트에서 첫 등록 뒤 적용" : @"막기+털기 끔"];
 }
 
-// The deck-rig and AI-draw checkboxes and the line under them. The checkbox looks dimmed while the
-// host check says the rig cannot apply here; the check itself is unchanged.
 + (void)syncRigLine {
-    if (!gRigBtn) return;
-    [gRigBtn setTitle:gRigDeck ? @"☑ 덱조작 (호스트, 내 차례마다)" : @"☐ 덱조작 (호스트, 내 차례마다)"
-             forState:UIControlStateNormal];
-    const int code = rkHostGate(YES);
-    const BOOL ok = code == RK_GATE_OK;
-    gRigBtn.alpha = ok ? 1.0 : 0.55;
-    [gDrawBtn setTitle:gDrawRig ? @"☑ AI 드로우 조작 (호스트)" : @"☐ AI 드로우 조작 (호스트)"
-              forState:UIControlStateNormal];
-    gDrawBtn.alpha = ok ? 1.0 : 0.55;
-    NSString *why = [NSString stringWithUTF8String:rkGateWhy(code)] ?: @"?";
-    if (ok) {
-        gRigNoteLabel.text = gRigApplied ? @"이번 판에 적용 중 (다 낼 수 없는 차례에만 교체)"
-                           : gRigDeck   ? @"이 판에서 적용 가능 (AUTO가 내 차례마다 확인)"
-                                        : @"이 판에서 사용 가능";
-        gRigNoteLabel.textColor = [UIColor systemGreenColor];
-    } else if (code == RK_GATE_NODATA) {
-        gRigNoteLabel.text = @"대전 중이 아님 — 호스트에서만 적용";
-        gRigNoteLabel.textColor = [UIColor lightGrayColor];
-    } else {
-        gRigNoteLabel.text = [NSString stringWithFormat:@"이 판에서는 안 됨: %@", why];
-        gRigNoteLabel.textColor = [UIColor systemOrangeColor];
-    }
 }
 
 + (void)hideSpeedPanel {
@@ -4464,7 +4479,6 @@ static int rkMyRackCount(NSArray *tiles) {
 // is drawn. Nothing
 // happens on other players' turns, or when whose turn it is cannot be read.
 + (void)autoTap {
-    if (gWinMode) { [self stopWinMode:@"WIN 중지"]; return; }
     if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
     ensureHooksMainThread();
     gTurnMode = YES;
@@ -4524,8 +4538,8 @@ static int rkMyRackCount(NSArray *tiles) {
     else if (gWinMode && gRigDeck && !gRigTurnDone && !gAutoTimer && gTurn.phase == RK_PH_IDLE) {
         if (rkRigMaybe() > 0) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
     }
-    // AI draw rig: WIN mode only.
-    if (gWinMode && (mine == 0 || gDrawWatchID)) rkDrawRigTick();
+    // AI draw rig: always active when host (runs on other players' turns).
+    if (mine == 0 || gDrawWatchID) rkDrawRigTick();
     if (mine != gTurnLastMine) {
         if (mine < 0 || gTurnLastMine == -1)
             RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
@@ -4545,7 +4559,12 @@ static int rkMyRackCount(NSArray *tiles) {
         [self toast:@"AUTO: 차례가 끝나 배치를 멈춤"];
         break;
     case RK_TA_END_OK:
-        [self toast:gTurnEndKind == 2 ? @"AUTO: 한 장 뽑고 차례 넘김" : @"AUTO: 확정하고 차례 넘김"];
+        if (gWinMode) {
+            [self stopWinMode:gTurnEndKind == 2 ? @"⚡ WIN: 드로우로 끝남 (전부 못 냄)"
+                                                : @"⚡ WIN 완료"];
+        } else {
+            [self toast:gTurnEndKind == 2 ? @"AUTO: 한 장 뽑고 차례 넘김" : @"AUTO: 확정하고 차례 넘김"];
+        }
         break;
     case RK_TA_END_RETRY: {
         int rackNow = rkMyRackCount(tiles);
