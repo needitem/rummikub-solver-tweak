@@ -3529,6 +3529,31 @@ static BOOL rkIsHost(void **mgdOut) {
     return YES;
 }
 
+// Attempt to become the Photon MasterClient via PhotonNetwork.SetMasterClient.
+// Returns 1 on success, 0 on failure, -1 if unreadable.
+static int rkTakeMaster(void) {
+    void *net = rkPhotonNetwork();
+    if (!net) { RKLOG(@"[master] PhotonNetwork not found"); return -1; }
+    // Already master?
+    if (rkPhotonFlag("get_IsMasterClient") == 1) return 1;
+    // Get local player
+    BOOL ok = NO;
+    void *localPlayer = rkInvoke0(NULL, net, "get_LocalPlayer", &ok);
+    if (!ok || !localPlayer) { RKLOG(@"[master] get_LocalPlayer failed"); return -1; }
+    // Call SetMasterClient(Player)
+    void *m = NULL;
+    for (void *k = net; k && !m; k = rkParent(k))
+        m = f_class_get_method_from_name ? f_class_get_method_from_name(k, "SetMasterClient", 1) : NULL;
+    if (!m) { RKLOG(@"[master] SetMasterClient not found"); return -1; }
+    void *exc = NULL;
+    void *args[1] = { localPlayer };
+    void *ret = f_runtime_invoke(m, NULL, args, &exc);
+    if (exc) { RKLOG(@"[master] SetMasterClient exception"); return 0; }
+    BOOL result = ret ? *(bool *)((char *)ret + 0x10) : NO;
+    RKLOG(@"[master] SetMasterClient -> %s", result ? "true" : "false");
+    return result ? 1 : 0;
+}
+
 static double gRigSyncUntil = 0;     // AUTO waits for the view until then
 static int gRigIDs[RK_RIG_MAX], gRigNIDs = 0; // my rack's card IDs after the rig
 static BOOL gRigTurnDone = NO;      // this turn of mine is rigged (or needed nothing)
@@ -4159,8 +4184,18 @@ static CGFloat rkRackPitch(NSArray *tiles) {
 + (void)winTap {
     if (gWinMode) { [self stopWinMode:@"WIN 중지"]; return; }
     ensureHooksMainThread();
+    // If not host, try to take master first
+    if (rkPhotonFlag("get_IsMasterClient") != 1) {
+        int r = rkTakeMaster();
+        if (r == 1) {
+            [self toast:@"⚡ 호스트 탈취 성공 — WIN 시작"];
+        } else {
+            [self toast:@"⚡ 호스트 탈취 시도 중 — WIN 대기"];
+        }
+    }
     gWinMode = YES;
     gRigDeck = YES;
+    gDrawRig = YES;
     gRigApplied = NO;
     gTurnMode = YES;
     gTurnStartedAt = CFAbsoluteTimeGetCurrent();
@@ -4168,7 +4203,8 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gTurnLastMine = -2;
     [self styleWin:YES];
     [self styleAuto:YES];
-    [self toast:@"⚡ WIN 모드 — 덱 조작 + 자동 전부 내기"];
+    if (rkPhotonFlag("get_IsMasterClient") == 1)
+        [self toast:@"⚡ WIN 모드 — 덱 조작 + 자동 전부 내기"];
     [gTurnTimer invalidate];
     gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
         [RKOverlay turnTick];
@@ -4465,9 +4501,19 @@ static int rkMyRackCount(NSArray *tiles) {
         tiles = rkGatherTiles(H, scale);     // also refreshes gMyID and gView
     }
     // Host only: anything else (not the host, unreadable game data) stops AUTO.
-    // Allowed a few seconds after AUTO is switched on for the match data to appear.
+    // WIN mode: if not host, try to take master before giving up.
     int gate = rkHostGate(NO);
     if (gate != RK_GATE_OK) {
+        if (gWinMode && gate != RK_GATE_NODATA && rkPhotonFlag("get_IsMasterClient") != 1) {
+            static double sLastTake = -1e9;
+            double now = CFAbsoluteTimeGetCurrent();
+            if (now - sLastTake > 3.0) {
+                sLastTake = now;
+                int r = rkTakeMaster();
+                if (r == 1) { [self toast:@"⚡ 호스트 탈취 성공"]; return; }
+            }
+            if (now - gTurnStartedAt < 10.0) return;
+        }
         if (gate != RK_GATE_NODATA || CFAbsoluteTimeGetCurrent() - gTurnStartedAt > 5.0)
             [self stopTurnMode:rkGateMsg(gate)];
         return;
