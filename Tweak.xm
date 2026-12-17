@@ -3395,10 +3395,12 @@ static BOOL rkFireTurnMove(const char *typeName, int fallback) {
 static UIWindow *gWin = nil;
 static RKDrawView *gDraw = nil;
 static UILabel *gToast = nil;
-static UIButton *gBtn = nil;
+static UIButton *gBtn = nil;          // 손패 보기 (now hidden, toggled from AUTO settings)
 static NSTimer *gRefreshTimer = nil;
+static UIButton *gWinBtn = nil;       // Instant Win button (rig + auto play)
 static UIButton *gAutoBtn = nil;
 static UIButton *gRobotBtn = nil;
+static UIButton *gShowHandBtn = nil;  // 손패 보기 체크박스 in AUTO settings
 static NSTimer *gAutoTimer = nil;   // paces auto-place: one move per tick
 // AUTO mode: while on, each of my turns is played (or drawn) by itself.
 static BOOL gTurnMode = NO;
@@ -3430,6 +3432,9 @@ static NSString * const kRobotKey = @"rk_robot";
 static NSTimeInterval gAutoTick = 0.6;
 static UIView *gSpeedPanel = nil;
 static UILabel *gSpeedLabel = nil;
+static BOOL gShowHand = NO;           // 손패 보기 (체크박스 on/off)
+static NSString * const kShowHandKey = @"rk_show_hand";
+static BOOL gWinMode = NO;            // Instant Win mode active
 
 // ================= Deck rig: rewrite my hand to a perfect 14-tile set =================
 static BOOL gRigDeck = NO;
@@ -3955,6 +3960,7 @@ static void rkLoadAutoTick(void) {
     gRigDeck = [[NSUserDefaults standardUserDefaults] boolForKey:kRigKey];
     gDefend = [[NSUserDefaults standardUserDefaults] boolForKey:kDefendKey];
     gDrawRig = [[NSUserDefaults standardUserDefaults] boolForKey:kDrawKey];
+    gShowHand = [[NSUserDefaults standardUserDefaults] boolForKey:kShowHandKey];
 }
 
 // A floating control: tap to act, drag to move it out of the way.
@@ -4133,13 +4139,65 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [gBtn setTitle:on ? @"👁 ON" : @"👁 손패" forState:UIControlStateNormal];
 }
 
-/* Hold AUTO for its settings: speed per tile, robot mode, deck rig, block + shed. */
++ (void)syncHandState {
+    if (gShowHand && !gRefreshTimer) [self toggle];
+    else if (!gShowHand && gRefreshTimer) [self toggle];
+}
+
++ (void)toggleShowHand {
+    gShowHand = !gShowHand;
+    [[NSUserDefaults standardUserDefaults] setBool:gShowHand forKey:kShowHandKey];
+    [self syncShowHandBtn];
+    [self syncHandState];
+}
+
++ (void)syncShowHandBtn {
+    if (!gShowHandBtn) return;
+    [gShowHandBtn setTitle:gShowHand ? @"☑ 손패 보기" : @"☐ 손패 보기"
+                  forState:UIControlStateNormal];
+}
+
+// Instant Win: rig deck + auto play all tiles at once
++ (void)winTap {
+    if (gWinMode) { [self stopWinMode:@"WIN 중지"]; return; }
+    ensureHooksMainThread();
+    gWinMode = YES;
+    gRigDeck = YES;
+    gRigApplied = NO;
+    gTurnMode = YES;
+    gTurnStartedAt = CFAbsoluteTimeGetCurrent();
+    memset(&gTurn, 0, sizeof(gTurn));
+    gTurnLastMine = -2;
+    [self styleWin:YES];
+    [self styleAuto:YES];
+    [self toast:@"⚡ WIN 모드 — 덱 조작 + 자동 전부 내기"];
+    [gTurnTimer invalidate];
+    gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
+        [RKOverlay turnTick];
+    }];
+    [self turnTick];
+}
+
++ (void)stopWinMode:(NSString *)why {
+    gWinMode = NO;
+    gRigDeck = NO;
+    [self stopTurnMode:why];
+    [self styleWin:NO];
+}
+
++ (void)styleWin:(BOOL)on {
+    gWinBtn.backgroundColor = on ? [[UIColor systemRedColor] colorWithAlphaComponent:0.95]
+                                 : [[UIColor systemPurpleColor] colorWithAlphaComponent:0.9];
+    [gWinBtn setTitle:on ? @"⏹ WIN" : @"⚡ WIN" forState:UIControlStateNormal];
+}
+
+/* Hold AUTO for its settings: speed per tile, robot mode, hand view, block + shed. */
 + (void)holdAuto:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (gSpeedPanel) { [self hideSpeedPanel]; return; }
 
     UIView *root = gWin.rootViewController.view;
-    CGFloat w = 248, h = 278;
+    CGFloat w = 248, h = 210;
     CGRect b = root.bounds;
     CGFloat x = MIN(MAX(12, gAutoBtn.center.x - w / 2), b.size.width - w - 12);
     CGFloat y = MIN(gAutoBtn.frame.origin.y + gAutoBtn.frame.size.height + 8,
@@ -4175,46 +4233,20 @@ static CGFloat rkRackPitch(NSArray *tiles) {
         forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:gRobotBtn];
 
-    // Deck rig: a setting of AUTO now, not a floating button of its own. It can
-    // always be ticked (it applies when a host match starts); the line under it says
-    // whether this match allows it and, if not, why.
-    gRigBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gRigBtn.frame = CGRectMake(12, 94, w - 24, 26);
-    gRigBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    gRigBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
-    gRigBtn.layer.cornerRadius = 6;
-    gRigBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    gRigBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
-    [gRigBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [gRigBtn addTarget:self action:@selector(toggleRig)
+    gShowHandBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    gShowHandBtn.frame = CGRectMake(12, 94, w - 24, 26);
+    gShowHandBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    gShowHandBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
+    gShowHandBtn.layer.cornerRadius = 6;
+    gShowHandBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    gShowHandBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
+    [gShowHandBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [gShowHandBtn addTarget:self action:@selector(toggleShowHand)
         forControlEvents:UIControlEventTouchUpInside];
-    [p addSubview:gRigBtn];
+    [p addSubview:gShowHandBtn];
 
-    gRigNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 122, w - 32, 30)];
-    gRigNoteLabel.font = [UIFont systemFontOfSize:11];
-    gRigNoteLabel.numberOfLines = 2;
-    gRigNoteLabel.adjustsFontSizeToFitWidth = YES;
-    gRigNoteLabel.minimumScaleFactor = 0.8;
-    [p addSubview:gRigNoteLabel];
-
-    // AI draw rig: the same kind of checkbox, under the same host check.
-    gDrawBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gDrawBtn.frame = CGRectMake(12, 154, w - 24, 26);
-    gDrawBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    gDrawBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
-    gDrawBtn.layer.cornerRadius = 6;
-    gDrawBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    gDrawBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
-    [gDrawBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [gDrawBtn addTarget:self action:@selector(toggleDraw)
-        forControlEvents:UIControlEventTouchUpInside];
-    [p addSubview:gDrawBtn];
-
-    // Block + shed: after my first meld, with the opponents' racks, stop an opponent
-    // from going out next turn (or shed points when nothing stops them). Host only;
-    // the line under it says whether this match allows it.
     gDefendBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gDefendBtn.frame = CGRectMake(12, 186, w - 24, 26);
+    gDefendBtn.frame = CGRectMake(12, 126, w - 24, 26);
     gDefendBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     gDefendBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
     gDefendBtn.layer.cornerRadius = 6;
@@ -4225,7 +4257,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
         forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:gDefendBtn];
 
-    gDefendNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 214, w - 32, 30)];
+    gDefendNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 154, w - 32, 22)];
     gDefendNoteLabel.font = [UIFont systemFontOfSize:11];
     gDefendNoteLabel.numberOfLines = 2;
     gDefendNoteLabel.adjustsFontSizeToFitWidth = YES;
@@ -4233,7 +4265,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [p addSubview:gDefendNoteLabel];
 
     UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
-    close.frame = CGRectMake(w - 74, 246, 62, 26);
+    close.frame = CGRectMake(w - 74, h - 32, 62, 26);
     [close setTitle:@"닫기" forState:UIControlStateNormal];
     [close setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     close.titleLabel.font = [UIFont boldSystemFontOfSize:13];
@@ -4246,9 +4278,9 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     [root addSubview:p];
     gSpeedPanel = p;
     [self syncSpeedLabel];
+    [self syncShowHandBtn];
     [gPanelTimer invalidate];
     gPanelTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t){
-        [RKOverlay syncRigLine];
         [RKOverlay syncDefendLine];
     }];
 }
@@ -4269,7 +4301,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gSpeedLabel.text = [NSString stringWithFormat:@"타일당 %.2f초", gAutoTick];
     [gRobotBtn setTitle:gRobotMode ? @"☑ 로봇 (세트 통째로)" : @"☐ 로봇 (세트 통째로)"
                forState:UIControlStateNormal];
-    [self syncRigLine];
+    [self syncShowHandBtn];
     [self syncDefendLine];
 }
 
@@ -4335,11 +4367,9 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     gSpeedPanel = nil;
     gSpeedLabel = nil;
     gRobotBtn = nil;
-    gRigBtn = nil;
-    gRigNoteLabel = nil;
+    gShowHandBtn = nil;
     gDefendBtn = nil;
     gDefendNoteLabel = nil;
-    gDrawBtn = nil;
 }
 
 + (void)toggleDraw {
@@ -4400,6 +4430,7 @@ static int rkMyRackCount(NSArray *tiles) {
 // is drawn. Nothing
 // happens on other players' turns, or when whose turn it is cannot be read.
 + (void)autoTap {
+    if (gWinMode) { [self stopWinMode:@"WIN 중지"]; return; }
     if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
     ensureHooksMainThread();
     gTurnMode = YES;
@@ -4407,8 +4438,7 @@ static int rkMyRackCount(NSArray *tiles) {
     memset(&gTurn, 0, sizeof(gTurn));
     gTurnLastMine = -2;
     [self styleAuto:YES];
-    [self toast:gRigDeck ? @"AUTO 켜짐 (덱조작 켬) — 내 차례를 기다리는 중"
-                         : @"AUTO 켜짐 — 내 차례를 기다리는 중 (길게 누르면 설정)"];
+    [self toast:@"AUTO 켜짐 — 내 차례를 기다리는 중 (길게 누르면 설정)"];
     [gTurnTimer invalidate];
     gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
         [RKOverlay turnTick];
@@ -4420,6 +4450,7 @@ static int rkMyRackCount(NSArray *tiles) {
     [gTurnTimer invalidate]; gTurnTimer = nil;
     [gAutoTimer invalidate]; gAutoTimer = nil;
     gTurnMode = NO;
+    if (gWinMode) { gWinMode = NO; gRigDeck = NO; [self styleWin:NO]; }
     memset(&gTurn, 0, sizeof(gTurn));
     [self styleAuto:NO];
     if (why) [self toast:why];
@@ -5127,15 +5158,22 @@ static int rkMyRackCount(NSArray *tiles) {
     gWin = win;
     UIView *root = vc.view;
     CGRect b = win.bounds;
-    // Both buttons are draggable. They sit over a live board, so wherever they
-    // default to will sometimes be exactly where a tile needs to be reached.
+    // Hand view button (hidden by default; toggled from AUTO settings panel)
     UIButton *btn = rkMakeButton(@"👁 손패", [UIColor systemGreenColor],
-                                 CGRectMake(b.size.width - 92, 60, 78, 40),
+                                 CGRectMake(b.size.width - 92, 20, 78, 40),
                                  self, @selector(toggle));
+    btn.hidden = YES;
     [root addSubview:btn];
-    [root bringSubviewToFront:btn];
     gBtn = btn;
 
+    // WIN button: deck rig + auto play everything
+    UIButton *wb = rkMakeButton(@"⚡ WIN", [UIColor systemPurpleColor],
+                                CGRectMake(b.size.width - 92, 60, 78, 40),
+                                self, @selector(winTap));
+    [root addSubview:wb];
+    gWinBtn = wb;
+
+    // AUTO button: auto play only (no deck rig)
     UIButton *ab = rkMakeButton(@"⚙︎ AUTO", [UIColor systemOrangeColor],
                                 CGRectMake(b.size.width - 92, 106, 78, 40),
                                 self, @selector(autoTap));
@@ -5169,10 +5207,11 @@ static int rkMyRackCount(NSArray *tiles) {
     [root addSubview:toast];
     gToast = toast;
 
+    if (gShowHand) [self syncHandState];
     rkBoot("overlay-built");
-    // keep the button on top even if the game adds views later
+    // keep the buttons on top even if the game adds views later
     [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm){
-        if (!btn.hidden && btn.superview) [btn.superview bringSubviewToFront:btn];
+        if (wb.superview) [wb.superview bringSubviewToFront:wb];
         // Arm the capture/observation hooks here rather than from the AUTO button,
         // so they are in place for moves the player makes by hand too.
         ensureHooksMainThread();
