@@ -3617,9 +3617,13 @@ static int rkRigMaster(void) {
         rkFieldInfo(cls, "StackCards", &oStack, NULL);
         rkFieldInfo(cls, "CardsByPlayerID", &oByPlayer, NULL);
         rkFieldInfo(cls, "Cards", &oCards, NULL);
-        if (mc) rkFieldInfo(f_object_get_class(mc), "MultiplayerMasterRef", &oMM, NULL);
-        RKLOG(@"[rig] ByID@0x%zx Board@0x%zx Stack@0x%zx ByPlayer@0x%zx Cards@0x%zx MM@0x%zx",
-              oByID, oBoard, oStack, oByPlayer, oCards, oMM);
+        RKLOG(@"[rig] ByID@0x%zx Board@0x%zx Stack@0x%zx ByPlayer@0x%zx Cards@0x%zx",
+              oByID, oBoard, oStack, oByPlayer, oCards);
+    }
+    // oMM resolved separately: mc may appear later (non-host first, host next game)
+    if (!oMM && mc) {
+        rkFieldInfo(f_object_get_class(mc), "MultiplayerMasterRef", &oMM, NULL);
+        RKLOG(@"[rig] MM@0x%zx (resolved)", oMM);
     }
     if (!oByID || !oBoard || !oStack || !oByPlayer) { gRigNote = @"게임 데이터 구조가 다름"; return -1; }
     void **board = NULL, **stack = NULL, **rack = NULL; int nBoard = 0, nStack = 0, nRack = 0;
