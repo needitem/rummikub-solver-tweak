@@ -3957,9 +3957,7 @@ static void rkLoadAutoTick(void) {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:kAutoTickKey];
     if (v >= kAutoTickMin && v <= kAutoTickMax) gAutoTick = v;
     gRobotMode = [[NSUserDefaults standardUserDefaults] boolForKey:kRobotKey];
-    gRigDeck = [[NSUserDefaults standardUserDefaults] boolForKey:kRigKey];
     gDefend = [[NSUserDefaults standardUserDefaults] boolForKey:kDefendKey];
-    gDrawRig = [[NSUserDefaults standardUserDefaults] boolForKey:kDrawKey];
     gShowHand = [[NSUserDefaults standardUserDefaults] boolForKey:kShowHandKey];
 }
 
@@ -4475,14 +4473,13 @@ static int rkMyRackCount(NSArray *tiles) {
         return;
     }
     int mine = rkMyTurn();
-    // Deck rig, on each of my turns before AUTO decides: change my rack only when it
-    // cannot already go out (rkRigMaster). The rig has its own host check.
+    // Deck rig: WIN mode only. AUTO never rigs.
     if (mine != 1) gRigTurnDone = NO;
-    else if (gRigDeck && !gRigTurnDone && !gAutoTimer && gTurn.phase == RK_PH_IDLE) {
+    else if (gWinMode && gRigDeck && !gRigTurnDone && !gAutoTimer && gTurn.phase == RK_PH_IDLE) {
         if (rkRigMaybe() > 0) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
     }
-    // AI draw rig: on the AI's turns (and once more after, to see its draw).
-    if (mine == 0 || gDrawWatchID) rkDrawRigTick();
+    // AI draw rig: WIN mode only.
+    if (gWinMode && (mine == 0 || gDrawWatchID)) rkDrawRigTick();
     if (mine != gTurnLastMine) {
         if (mine < 0 || gTurnLastMine == -1)
             RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
