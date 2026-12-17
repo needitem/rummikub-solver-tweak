@@ -5061,7 +5061,7 @@ static int rkMyRackCount(NSArray *tiles) {
         RKMove mv;
         int stepped = 0;
         if (!over && plan->qcount) {
-            int robot = (gRobotMode && !gRigApplied) ? 1 : 0;
+            int robot = gRigApplied ? 1 : (gRobotMode ? 1 : 0);
             stepped = rkAutoStep(L, plan, robot, &idle, &mv);
             if (rkLogOn()) {
                 int ne = MIN(plan->evN, (int)RK_EV_CAP);
