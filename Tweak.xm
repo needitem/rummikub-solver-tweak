@@ -3601,11 +3601,12 @@ static int rkRigMaster(void) {
     BOOL isHost = rkIsHost(&mgd);
     if (isHost) mc = rkMasterClient(&mgd);
     if (!mgd) {
-        // Non-host: use the local game data copy (rkGameData)
         mgd = rkGameData();
     }
     if (!mgd) { gRigNote = @"게임 데이터를 못 찾음"; return -1; }
-    RKLOG(@"[rig] isHost=%d mgd=%p mc=%p", isHost, mgd, mc);
+    void *viewGD = rkGameData();
+    RKLOG(@"[rig] isHost=%d mgd=%p mc=%p viewGD=%p same=%d",
+          isHost, mgd, mc, viewGD, mgd == viewGD);
 
     static size_t oByID = 0, oBoard = 0, oStack = 0, oByPlayer = 0, oCards = 0, oMM = 0;
     static BOOL sRes = NO;
@@ -3764,6 +3765,37 @@ static int rkRigMaster(void) {
         gRigNote = @"적용 중 실패 — 원래대로 되돌림";
         return -1;
     }
+    // If the view game data is a separate object, mirror the swaps there too.
+    // Without this, the master copy has rigged values but the view still shows
+    // the originals, so the solver reads old values and tiles look unchanged.
+    if (ok && nSwap > 0 && viewGD && viewGD != mgd && oByID && oByPlayer && oStack) {
+        void *vByID = *(void **)((char *)viewGD + oByID);
+        void *vStack = *(void **)((char *)viewGD + oStack);
+        void *vMyKey = f_string_new ? f_string_new(gMyID.UTF8String) : NULL;
+        void *vMyList = vMyKey ? rkInvoke1(*(void **)((char *)viewGD + oByPlayer), "get_Item", vMyKey) : NULL;
+        void **vRack = NULL, **vSt = NULL; int vnRack = 0, vnStack = 0;
+        BOOL vOK = rkListItems(vMyList, &vRack, &vnRack) && rkListItems(vStack, &vSt, &vnStack);
+        int vDone = 0;
+        if (vOK && vnRack == nRack && vnStack == nStack) {
+            void **vCardsArr = NULL; int vnCards = 0;
+            if (oCards) rkListItems(*(void **)((char *)viewGD + oCards), &vCardsArr, &vnCards);
+            for (int i = 0; i < nSwap; i++) {
+                void *a = vRack[give[i]], *b = vSt[take[i]];
+                if (!a || !b) continue;
+                int ia = *(int *)((char *)a + OFF.card_CardID), ib = *(int *)((char *)b + OFF.card_CardID);
+                rkCardSwapIdentity(a, b);
+                if (vByID) { rkDictSet(vByID, ib, a); rkDictSet(vByID, ia, b); }
+                if (vCardsArr && ia >= 0 && ib >= 0 && ia < vnCards && ib < vnCards &&
+                    vCardsArr[ia] == a && vCardsArr[ib] == b) {
+                    vCardsArr[ia] = b; vCardsArr[ib] = a;
+                }
+                vDone++;
+            }
+        }
+        RKLOG(@"[rig] view mirror: viewGD=%p vRack=%d vStack=%d swapped=%d/%d",
+              viewGD, vnRack, vnStack, vDone, nSwap);
+    }
+
     gRigNIDs = 0;
     for (int i = 0; i < nRack && i < RK_RIG_MAX; i++) gRigIDs[gRigNIDs++] = *(int *)((char *)rack[i] + OFF.card_CardID);
     gRigSyncUntil = CFAbsoluteTimeGetCurrent() + 8.0;
