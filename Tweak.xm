@@ -3059,12 +3059,18 @@ static void rkLogClassChain(const char *tag, void *cls) {
 static void *gGDHolderCls = NULL;      // MonoBehaviour class holding it
 static size_t gGDHolderOff = 0;        // offset of the RmkbGameData field
 static double gGDLastSearch = -1e9;
+static void *rkInvoke1(void *obj, const char *method, void *arg);
 
 // How likely a field is to hold the game currently being played.
+// Prefer SlaveClient (always live in both host and non-host matches) over
+// MasterClient (which stays populated with stale data from a previous host match
+// once this device plays a non-host match).
 static int rkGDFieldScore(const char *cls, const char *fld) {
     int s = 0;
     if (rkNameHas(fld, "Current")) s += 4;
     if (rkNameHas(fld, "GameData")) s += 1;
+    if (rkNameHas(cls, "Slave")) s += 6;
+    if (rkNameHas(cls, "MasterClient")) s -= 6;
     if (rkNameHas(cls, "Master") || rkNameHas(cls, "Client") || rkNameHas(cls, "Flow")) s += 2;
     if (rkNameHas(cls, "AI") || rkNameHas(cls, "Tutorial") || rkNameHas(cls, "Competition")) s -= 3;
     static const char *bad[] = { "Prev", "Last", "Old", "Start", "Backup", "Temp", "Saved",
@@ -3073,28 +3079,63 @@ static int rkGDFieldScore(const char *cls, const char *fld) {
     return s;
 }
 
+// 1 active & enabled, 0 inactive, -1 unavailable.
+static int rkBehaviourActive(void *beh) {
+    if (!beh || !gCoreImg || !f_class_from_name || !f_class_get_method_from_name || !f_runtime_invoke) return -1;
+    static void *sGet = NULL; static BOOL sTried = NO;
+    if (!sTried) {
+        sTried = YES;
+        void *bc = f_class_from_name(gCoreImg, "UnityEngine", "Behaviour");
+        sGet = bc ? f_class_get_method_from_name(bc, "get_isActiveAndEnabled", 0) : NULL;
+    }
+    if (!sGet) return -1;
+    void *exc = NULL;
+    void *box = f_runtime_invoke(sGet, beh, NULL, &exc);
+    if (exc || !box) return -1;
+    return *(bool *)((char *)box + 0x10) ? 1 : 0;
+}
+
+// Verify gd belongs to the current player when gMyID is known (rejects stale
+// RmkbGameData left over from a previous match).
+static BOOL rkGDHasMe(void *gd) {
+    if (!gd) return NO;
+    if (!gMyID.length || !f_string_new) return YES;
+    void *s = f_string_new(gMyID.UTF8String);
+    return s && rkInvoke1(gd, "ClientByID", s) != NULL;
+}
+
 static void *rkGDRead(void *holderCls, size_t off) {
     size_t n = 0;
     void **objs = rkLiveObjects(holderCls, &n);
-    for (size_t i = 0; objs && i < n; i++) {
-        if (!objs[i]) continue;
-        void *gd = *(void **)((char *)objs[i] + off);
-        if (gd && f_object_get_class && rkDerives(f_object_get_class(gd), "RmkbGameData")) return gd;
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; objs && i < n; i++) {
+            if (!objs[i]) continue;
+            if (pass == 0 && rkBehaviourActive(objs[i]) == 0) continue;
+            void *gd = *(void **)((char *)objs[i] + off);
+            if (gd && f_object_get_class && rkDerives(f_object_get_class(gd), "RmkbGameData") &&
+                rkGDHasMe(gd))
+                return gd;
+        }
     }
     return NULL;
 }
 
 // Search Assembly-CSharp's game MonoBehaviours (Rmkb*/Base*) for an instance field
 // typed BaseGameData or a subclass, best-scoring first, and keep the first one
-// that holds a live RmkbGameData. Searches at most every 5 s.
+// that holds a live RmkbGameData. Searches at most every 5 s (or immediately when
+// a previously valid holder goes stale).
 static void *rkGameData(void) {
     if (!ensureImages() || !f_class_get_parent || !f_object_get_class) return NULL;
+    BOOL dropped = NO;
     if (gGDHolderCls) {
         void *gd = rkGDRead(gGDHolderCls, gGDHolderOff);
         if (gd) return gd;
+        gGDHolderCls = NULL;
+        gGDHolderOff = 0;
+        dropped = YES;
     }
     double now = CFAbsoluteTimeGetCurrent();
-    if (now - gGDLastSearch < 5.0) return NULL;
+    if (!dropped && now - gGDLastSearch < 5.0) return NULL;
     gGDLastSearch = now;
     if (!f_image_get_class_count || !f_image_get_class) return NULL;
 
@@ -3130,6 +3171,7 @@ static void *rkGameData(void) {
         void *gd = rkGDRead(cand[a].cls, cand[a].off);
         if (!gd) continue;
         gGDHolderCls = cand[a].cls; gGDHolderOff = cand[a].off;
+        RKLOG(@"[turn] gamedata holder: %s.%s (score=%d)", cand[a].cn, cand[a].fn ?: "?", cand[a].score);
         return gd;
     }
     // Logged only when nothing usable was found, once per change.
@@ -3810,6 +3852,7 @@ static BOOL gTurnMode = NO;
 static NSTimer *gTurnTimer = nil;    // polls whose turn it is
 static RKTurn gTurn;                 // see RK_TURN_CORE
 static int gTurnLastMine = -2;       // last rkMyTurn value (for logging/toasts)
+static void *gTurnLastView = NULL;   // detects a new match so gTurn resets cleanly
 static int gTurnEndKind = 0;         // 1 confirm, 2 draw: what ended (or is ending) the turn
 static int gTurnRackAtEnd = -1;      // my rack size when that move went out (-1 unknown)
 static const NSTimeInterval kTurnPoll = 0.5;
@@ -3832,6 +3875,7 @@ static UILabel *gSpeedLabel = nil;
 static BOOL gShowHand = NO;           // 손패 보기 (체크박스 on/off)
 static NSString * const kShowHandKey = @"rk_show_hand";
 static BOOL gWinMode = NO;            // Instant Win mode active
+static NSTimer *gWinTimer = nil;
 
 // ================= Deck rig: rewrite my hand to a perfect 14-tile set =================
 static BOOL gRigDeck = NO;
@@ -4204,6 +4248,8 @@ static int rkRigMaster(void) {
                 void *a = vRack[give[i]], *b = vSt[take[i]];
                 if (!a || !b) continue;
                 int ia = *(int *)((char *)a + OFF.card_CardID), ib = *(int *)((char *)b + OFF.card_CardID);
+                int wantID = *(int *)((char *)rack[give[i]] + OFF.card_CardID);
+                if (ia == wantID) continue;                    // already synced by UpdateGameDataInRoom
                 rkCardSwapIdentity(a, b);
                 if (vByID) { rkDictSet(vByID, ib, a); rkDictSet(vByID, ia, b); }
                 if (vCardsArr && ia >= 0 && ib >= 0 && ia < vnCards && ib < vnCards &&
@@ -4465,40 +4511,56 @@ static CGFloat rkRackPitch(NSArray *tiles) {
 // directly anyway — the only thing worth knowing at a glance is which tiles in
 // your hand can go out. AUTO handles the rest.
 + (void)refresh {
+    BOOL ownToast = !(gTurnMode || gWinMode || gWinTimer);
     CGFloat H = gWin.bounds.size.height;
     CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
     NSArray *tiles = rkGatherTiles(H, scale);
     if (!tiles.count) {
         gDraw.highlights = @[]; [gDraw setNeedsDisplay];
-        [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"]; return;
+        if (ownToast) [self toast:@"타일 좌표를 못 읽음 — 매치 화면에서"];
+        return;
     }
     int gate = rkHostGate(NO);
     if (gate != RK_GATE_OK) {
         gDraw.highlights = @[]; [gDraw setNeedsDisplay];
-        [self toast:rkGateMsg(gate)]; return;
+        if (ownToast) [self toast:rkGateMsg(gate)];
+        return;
+    }
+    // Before first meld (positively known), only rack tiles may form sets (30+ pts);
+    // otherwise include the board so manual play sees every usable rack tile.
+    int fm = rkFirstMeldPending();
+    BOOL pending = (fm == 1);
+    NSArray *solveTiles = tiles;
+    if (pending) {
+        NSMutableArray *rackOnly = [NSMutableArray array];
+        for (NSDictionary *t in tiles)
+            if ([t[@"loc"] intValue] == 1 && [t[@"mine"] boolValue]) [rackOnly addObject:t];
+        solveTiles = rackOnly;
     }
     // A bad read or an infeasible board rings nothing and says which it was: both
     // used to fall through to "nothing to play", which is not what is going on.
     RKResult *res = &gBridgeRes;
     RKPickTile *rec = NULL; int nRec = 0;
-    RKSolveStatus solveSt = rkSolveGathered(tiles, NO, res, &rec, &nRec);
+    RKSolveStatus solveSt = rkSolveGathered(solveTiles, NO, res, &rec, &nRec);
     if (solveSt == RK_SOLVE_NOTILES) {
-        [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."]; return;
+        if (ownToast) [self toast:@"타일을 못 읽음 — 매치 화면에서 다시."];
+        return;
     }
     if (solveSt == RK_SOLVE_BADREAD || solveSt == RK_SOLVE_INFEASIBLE) {
         gDraw.highlights = @[]; [gDraw setNeedsDisplay];
-        [self toast:solveSt == RK_SOLVE_BADREAD ? kRKBadReadMsg
-                                                : @"보드를 유효한 세트로 해석 못함 — 놓다 만 타일 정리 후 다시"];
+        if (ownToast) [self toast:solveSt == RK_SOLVE_BADREAD ? kRKBadReadMsg
+                                                              : @"보드를 유효한 세트로 해석 못함 — 놓다 만 타일 정리 후 다시"];
         return;
     }
 
     // Match against MY rack only, so a tile is ringed where it sits in the hand
     // rather than wherever else that face value appears.
+    BOOL shortMeld = pending && rkResultPoints(res) < RK_MIN_FIRST_MELD;
     static void *sRack = NULL; static int sRackCap = 0;
     RKPickTile *rack = (RKPickTile *)rkScratch(&sRack, &sRackCap, MAX(nRec, 1), sizeof(RKPickTile));
     int nRack = rack ? rkRackPool(rec, nRec, rack) : 0;
     static int pick[RK_MAX_PLACE];
-    int nPick = rkPickPlace(res, rack, nRack, pick, RK_MAX_PLACE);
+    int nPick = shortMeld ? 0 : rkPickPlace(res, rack, nRack, pick, RK_MAX_PLACE);
     // Rings went to odd places: a tile can sit in my rack in the model (Card) while
     // its 3D object is still flying there, is hidden, or is face down mid-deal, and
     // then its position is somewhere else on screen. Ring only a tile that the view
@@ -4507,7 +4569,7 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     CGRect bounds = CGRectInset(gWin.bounds, -4, -4);
     NSMutableArray *hi = [NSMutableArray arrayWithCapacity:(NSUInteger)nPick];
     for (int k = 0; k < nPick; k++) {
-        NSDictionary *t = tiles[(NSUInteger)rack[pick[k]].src];
+        NSDictionary *t = solveTiles[(NSUInteger)rack[pick[k]].src];
         if ([t[@"cloc"] intValue] != 1 || ![t[@"up"] boolValue]) continue;
         CGPoint p = [t[@"p"] CGPointValue];
         if (!CGRectContainsPoint(bounds, p)) continue;
@@ -4524,8 +4586,11 @@ static CGFloat rkRackPitch(NSArray *tiles) {
     rkStillCommit(tiles);
 
     gDraw.highlights = hi; gDraw.hidden = NO; [gDraw setNeedsDisplay];
-    [self toast:hi.count ? [NSString stringWithFormat:@"낼 수 있는 타일 %lu장", (unsigned long)hi.count]
-                         : @"지금 낼 수 있는 타일 없음"];
+    if (ownToast) {
+        [self toast:shortMeld ? @"첫 등록 30점 부족"
+                              : (hi.count ? [NSString stringWithFormat:@"낼 수 있는 타일 %lu장", (unsigned long)hi.count]
+                                          : @"지금 낼 수 있는 타일 없음")];
+    }
     [gDraw.superview bringSubviewToFront:gDraw];
     [gToast.superview bringSubviewToFront:gToast];
 }
@@ -4572,7 +4637,6 @@ static CGFloat rkRackPitch(NSArray *tiles) {
 
 // Instant Win: one-shot action. Take host if needed -> rig deck -> place all tiles -> confirm -> stop.
 // Never stays on past a single turn. Tapping again while waiting or running cancels cleanly.
-static NSTimer *gWinTimer = nil;
 static double gWinStartedAt = 0;
 static double gWinHostWaitStart = 0;
 static double gWinLastTake = -1e9;
@@ -4657,6 +4721,7 @@ static double gWinLastTake = -1e9;
     memset(&gTurn, 0, sizeof(gTurn));
     gTurn.seen = RK_TURN_SETTLE - 1;       // already confirmed my turn; decide right away
     gTurnLastMine = 1;
+    gTurnLastView = gView;
     [gTurnTimer invalidate];
     gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
         [RKOverlay turnTick];
@@ -4869,6 +4934,7 @@ static int rkMyRackCount(NSArray *tiles) {
     gTurnStartedAt = CFAbsoluteTimeGetCurrent();
     memset(&gTurn, 0, sizeof(gTurn));
     gTurnLastMine = -2;
+    gTurnLastView = gView;
     [self styleAuto:YES];
     [self toast:@"AUTO 켜짐 — 내 차례를 기다리는 중 (길게 누르면 설정)"];
     [gTurnTimer invalidate];
@@ -4898,6 +4964,11 @@ static int rkMyRackCount(NSArray *tiles) {
     NSArray *tiles = nil;
     if (!gAutoTimer) {                       // a running placement reads the board itself
         tiles = rkGatherTilesEx(0, 1, NO);   // lean read: no WorldToScreenPoint needed
+        if (gView != gTurnLastView || !tiles.count) {
+            memset(&gTurn, 0, sizeof(gTurn));
+            gTurnLastMine = -2;
+            gTurnLastView = gView;
+        }
     }
     int gate = rkHostGate(NO);
     if (gate != RK_GATE_OK) {
@@ -5137,12 +5208,13 @@ static int rkMyRackCount(NSArray *tiles) {
         }
     }
     if (choice == RK_TURN_DRAW) {
-        if (pending)
-            [self toast:@"AUTO: 첫 등록 30점을 못 만듦 — 한 장 뽑음"];
-        else if (placed > 0)
-            [self toast:[NSString stringWithFormat:@"AUTO: 다 낼 수 없음 (%d/%d장) — 한 장 뽑음",
-                         placed, rackTotal]];
+        NSString *drawMsg = pending
+            ? @"AUTO: 첫 등록 30점 부족 — 한 장 뽑는 중"
+            : (placed > 0
+                ? [NSString stringWithFormat:@"AUTO: 다 낼 수 없음 (%d/%d장) — 한 장 뽑는 중", placed, rackTotal]
+                : @"AUTO: 낼 타일 없음 — 한 장 뽑는 중");
         [self sendEndOfTurn:2 alternate:NO rack:rackTotal];
+        if (gTurn.phase == RK_PH_ENDING) [self toast:drawMsg];
         return;
     }
     if ([self placeTiles:tiles solveTiles:solveTiles res:res rec:rec count:nRec]) {
