@@ -3513,11 +3513,8 @@ static int rkFinalRound(const char **why) {
     return 0;
 }
 
-// Host guard for the deck rig and the AI draw rig, checked on its own right before
-// either touches the master copy, whatever the host check says: this device
-// must be the Photon master client AND hold the live RmkbMasterClient with the
-// game's master data. On any other device the data is only a copy that the host
-// overwrites, so nothing would stick; and these rigs never run anywhere else.
+// Host guard: returns YES when this device is the Photon master AND holds the
+// live RmkbMasterClient with the game's master data.
 static BOOL rkIsHost(void **mgdOut) {
     *mgdOut = NULL;
     if (rkPhotonFlag("get_IsMasterClient") != 1) return NO;
@@ -3539,6 +3536,37 @@ static void *rkMethodN(void *obj, const char *name, int argc) {
         if (m) return m;
     }
     return NULL;
+}
+
+// Find the live BaseMultiplayerMaster (or RmkbMultiplayerMaster) instance.
+static void *rkMultiMaster(void) {
+    void *cls = f_class_from_name(gAsmImg, "InfrMultiplayer", "RmkbMultiplayerMaster");
+    if (!cls) cls = f_class_from_name(gAsmImg, "InfrMultiplayer", "BaseMultiplayerMaster");
+    if (!cls) return NULL;
+    size_t n = 0;
+    void **objs = rkLiveObjects(cls, &n);
+    for (size_t i = 0; objs && i < n; i++) if (objs[i]) return objs[i];
+    return NULL;
+}
+
+static BOOL rkForceDataOnServer(void *mm, void *gd) {
+    if (!mm || !gd) return NO;
+    void *m = rkMethodN(mm, "ForceMyGameDataOnServer", 1);
+    if (!m) {
+        m = rkMethodN(mm, "ForceMyGameDataOnServer", 0);
+        if (m) {
+            void *exc = NULL;
+            f_runtime_invoke(m, mm, NULL, &exc);
+            RKLOG(@"[rig] ForceMyGameDataOnServer(0) -> %s", exc ? "FAIL" : "ok");
+            return exc == NULL;
+        }
+        RKLOG(@"[rig] ForceMyGameDataOnServer not found");
+        return NO;
+    }
+    void *args[1] = { gd }; void *exc = NULL;
+    f_runtime_invoke(m, mm, args, &exc);
+    RKLOG(@"[rig] ForceMyGameDataOnServer(1) -> %s", exc ? "FAIL" : "ok");
+    return exc == NULL;
 }
 
 static BOOL rkDictSet(void *dict, int key, void *val) {
@@ -3567,12 +3595,17 @@ static int rkRigMaster(void) {
     if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) {
         gRigNote = @"타일 정보를 아직 못 읽음"; return -1;
     }
-    int gate = rkHostGate(YES);
-    if (gate != RK_GATE_OK) { gRigNote = rkGateMsg(gate); return -1; }
+    // Try host path first; fall back to non-host (local data + ForceMyGameDataOnServer).
     void *mgd = NULL;
-    if (!rkIsHost(&mgd)) { gRigNote = @"이 기기가 호스트가 아님 — 덱조작 안 함"; return -1; }
-    void *mc = rkMasterClient(&mgd);
-    if (!mc || !mgd) { gRigNote = @"게임 기준 데이터를 못 찾음"; return -1; }
+    void *mc = NULL;
+    BOOL isHost = rkIsHost(&mgd);
+    if (isHost) mc = rkMasterClient(&mgd);
+    if (!mgd) {
+        // Non-host: use the local game data copy (rkGameData)
+        mgd = rkGameData();
+    }
+    if (!mgd) { gRigNote = @"게임 데이터를 못 찾음"; return -1; }
+    RKLOG(@"[rig] isHost=%d mgd=%p mc=%p", isHost, mgd, mc);
 
     static size_t oByID = 0, oBoard = 0, oStack = 0, oByPlayer = 0, oCards = 0, oMM = 0;
     static BOOL sRes = NO;
@@ -3584,11 +3617,11 @@ static int rkRigMaster(void) {
         rkFieldInfo(cls, "StackCards", &oStack, NULL);
         rkFieldInfo(cls, "CardsByPlayerID", &oByPlayer, NULL);
         rkFieldInfo(cls, "Cards", &oCards, NULL);
-        rkFieldInfo(f_object_get_class(mc), "MultiplayerMasterRef", &oMM, NULL);
+        if (mc) rkFieldInfo(f_object_get_class(mc), "MultiplayerMasterRef", &oMM, NULL);
         RKLOG(@"[rig] ByID@0x%zx Board@0x%zx Stack@0x%zx ByPlayer@0x%zx Cards@0x%zx MM@0x%zx",
               oByID, oBoard, oStack, oByPlayer, oCards, oMM);
     }
-    if (!oByID || !oBoard || !oStack || !oByPlayer || !oMM) { gRigNote = @"게임 데이터 구조가 다름"; return -1; }
+    if (!oByID || !oBoard || !oStack || !oByPlayer) { gRigNote = @"게임 데이터 구조가 다름"; return -1; }
     void **board = NULL, **stack = NULL, **rack = NULL; int nBoard = 0, nStack = 0, nRack = 0;
     if (!rkListItems(*(void **)((char *)mgd + oBoard), &board, &nBoard) ||
         !rkListItems(*(void **)((char *)mgd + oStack), &stack, &nStack)) {
@@ -3690,13 +3723,27 @@ static int rkRigMaster(void) {
             cardsArr[ia] = b; cardsArr[ib] = a;                // Cards[] indexed by ID
         }
     }
-    void *mm = *(void **)((char *)mc + oMM);
     if (ok && nSwap > 0) {
-        ok = mm && rkMethodN(mm, "UpdateGameDataInRoom", 1);
-        if (ok) {
-            void *args[1] = { mgd }; void *exc = NULL;
-            f_runtime_invoke(rkMethodN(mm, "UpdateGameDataInRoom", 1), mm, args, &exc);
-            ok = exc == NULL;
+        if (isHost && mc && oMM) {
+            // Host path: UpdateGameDataInRoom via the master's MultiplayerMasterRef
+            void *mm = *(void **)((char *)mc + oMM);
+            ok = mm && rkMethodN(mm, "UpdateGameDataInRoom", 1);
+            if (ok) {
+                void *args[1] = { mgd }; void *exc = NULL;
+                f_runtime_invoke(rkMethodN(mm, "UpdateGameDataInRoom", 1), mm, args, &exc);
+                ok = exc == NULL;
+            }
+            RKLOG(@"[rig] host publish via UpdateGameDataInRoom -> %s", ok ? "ok" : "FAIL");
+        } else {
+            // Non-host path: push modified local data via ForceMyGameDataOnServer
+            void *mm = rkMultiMaster();
+            if (mm) {
+                ok = rkForceDataOnServer(mm, mgd);
+            } else {
+                RKLOG(@"[rig] no MultiplayerMaster instance found, trying SetCustomProperties");
+                ok = NO;
+            }
+            RKLOG(@"[rig] non-host publish via ForceMyGameDataOnServer -> %s", ok ? "ok" : "FAIL");
         }
     }
     if (!ok) {
