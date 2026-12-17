@@ -524,10 +524,10 @@ static int rkTilesPlausible(const RKPickTile *t, int nt, int otherJokers) {
 //   3. else the first copy anywhere.
 // joker != 0 matches any joker (c, n ignored). after is a pool index or -1.
 // Marks the chosen tile used and returns its pool index, or -1.
-static int rkPickNear(RKPickTile *pool, int nPool, int c, int n, int joker, int after) {
+static int rkPickAdjacent(RKPickTile *pool, int nPool, int c, int n, int joker, int neighbor, int dx) {
     int ar = INT_MIN, ax = INT_MIN;
-    if (after >= 0 && after < nPool && pool[after].loc == 2) { ar = pool[after].gy; ax = pool[after].gx; }
-    const int nx = (int)((unsigned)ax + 1u);    // ax + 1 with wrap-around, no UB
+    if (neighbor >= 0 && neighbor < nPool && pool[neighbor].loc == 2) { ar = pool[neighbor].gy; ax = pool[neighbor].gx; }
+    const int nx = (int)((unsigned)ax + (unsigned)dx);    // wrap-around safe, no UB
     int board = -1, any = -1;
     for (int i = 0; i < nPool; i++) {
         const RKPickTile *t = &pool[i];
@@ -542,6 +542,10 @@ static int rkPickNear(RKPickTile *pool, int nPool, int c, int n, int joker, int 
     const int best = board >= 0 ? board : any;
     if (best >= 0) pool[best].used = 1;
     return best;
+}
+
+static int rkPickNear(RKPickTile *pool, int nPool, int c, int n, int joker, int after) {
+    return rkPickAdjacent(pool, nPool, c, n, joker, after, 1);
 }
 
 // My rack tiles out of a pick array, in order (the pool the overlay rings from).
@@ -642,6 +646,274 @@ static int rkClaimBlock(const RKSet *x, int nt, RKPickTile *pool, int nPool,
     return 0;
 }
 
+// Validate whether board block `b` (from rkBlockIds) is already a legal Rummikub
+// set sitting in strictly consecutive cells on one row. If so, fills *out and returns 1.
+static int rkParseBoardBlock(const RKPickTile *pool, int nPool, const int *blk, int b, RKSet *out) {
+    int mem[NNUM], m = 0;
+    for (int i = 0; i < nPool; i++) {
+        if (blk[i] != b) continue;
+        if (m >= NNUM) return 0;
+        mem[m++] = i;
+    }
+    if (m < 3) return 0;
+    for (int a = 1; a < m; a++)
+        for (int k = a; k > 0 && pool[mem[k]].gx < pool[mem[k - 1]].gx; k--) {
+            int t = mem[k]; mem[k] = mem[k - 1]; mem[k - 1] = t;
+        }
+    for (int k = 1; k < m; k++) {
+        if (pool[mem[k]].gy != pool[mem[0]].gy || pool[mem[k]].gx != pool[mem[k - 1]].gx + 1) return 0;
+    }
+    // Try RUN
+    int q0 = -1;
+    for (int q = 0; q < m; q++) if (!pool[mem[q]].j) { q0 = q; break; }
+    if (q0 < 0) return 0;
+    {
+        const int c0 = pool[mem[q0]].c;
+        const int base = pool[mem[q0]].n - q0;
+        int ok = (c0 >= 0 && c0 < NCOL && base >= 1 && base + m - 1 <= NNUM);
+        for (int q = 0; q < m && ok; q++) {
+            const RKPickTile *t = &pool[mem[q]];
+            if (!t->j && (t->c != c0 || t->n != base + q)) ok = 0;
+        }
+        if (ok) {
+            memset(out, 0, sizeof *out);
+            out->kind = RK_SET_RUN; out->n = (unsigned char)m;
+            out->color = (signed char)c0; out->num = (unsigned char)base;
+            for (int q = 0; q < m; q++) {
+                out->t[q].color = (signed char)c0;
+                out->t[q].num = (unsigned char)(base + q);
+                out->t[q].joker = pool[mem[q]].j ? 1 : 0;
+            }
+            return 1;
+        }
+    }
+    // Try GROUP (3 or 4 tiles, same number, distinct colours)
+    if (m == 3 || m == 4) {
+        const int num0 = pool[mem[q0]].n;
+        unsigned cmask = 0; int ok = (num0 >= 1 && num0 <= NNUM), nj = 0;
+        for (int q = 0; q < m && ok; q++) {
+            const RKPickTile *t = &pool[mem[q]];
+            if (t->j) { nj++; continue; }
+            if (t->n != num0 || t->c < 0 || t->c >= NCOL || (cmask & (1u << t->c))) ok = 0;
+            else cmask |= 1u << t->c;
+        }
+        if (ok) {
+            memset(out, 0, sizeof *out);
+            out->kind = RK_SET_GROUP; out->n = (unsigned char)m;
+            out->color = -1; out->num = (unsigned char)num0;
+            int idx = 0;
+            for (int c = 0; c < NCOL; c++) if (cmask & (1u << c)) {
+                out->t[idx].color = (signed char)c; out->t[idx].num = (unsigned char)num0; out->t[idx].joker = 0; idx++;
+            }
+            for (int j = 0; j < nj; j++) {
+                out->t[idx].color = -1; out->t[idx].num = (unsigned char)num0; out->t[idx].joker = 1; idx++;
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int rkCountSetJokers(const RKSet *s) {
+    int j = 0;
+    for (int q = 0; q < s->n && q < NNUM; q++) if (s->t[q].joker) j++;
+    return j;
+}
+
+static int rkCountResJokers(const RKResult *r) {
+    int j = 0;
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++) j += rkCountSetJokers(&r->sets[s]);
+    return j;
+}
+
+typedef struct {
+    int board[NCOL][NNUM + 1], rack[NCOL][NNUM + 1];
+    int jb, jr, allJokers, fullPlaced, fullJokers;
+    RKSet intact[RK_MAX_SETS];
+    unsigned char locked[RK_MAX_SETS];
+    int nIntact, nLocked, lockedJokers;
+    RKResult bestRem;
+    int hasBestRem;
+} RKMinDiffCtx;
+
+static void rkMinDiffApplySet(RKMinDiffCtx *ctx, const RKSet *s, int sign) {
+    for (int q = 0; q < s->n && q < NNUM; q++) {
+        const RKTile *t = &s->t[q];
+        if (t->joker) ctx->jb += sign;
+        else if (t->color >= 0 && t->color < NCOL && t->num >= 1 && t->num <= NNUM)
+            ctx->board[t->color][t->num] += sign;
+    }
+}
+
+// Divide-and-conquer locking of intact board sets: locks whole ranges in a single
+// solver call whenever doing so preserves exact max rack tiles placed (and jokers).
+static void rkMinDiffLockRange(RKMinDiffCtx *ctx, int lo, int hi) {
+    int rangeJ = 0, rangeCnt = 0;
+    for (int i = lo; i <= hi; i++) {
+        if (ctx->locked[i]) continue;
+        rkMinDiffApplySet(ctx, &ctx->intact[i], -1);
+        rangeJ += rkCountSetJokers(&ctx->intact[i]);
+        rangeCnt++;
+    }
+    if (!rangeCnt) return;
+    static RKResult tmp;
+    int p = ctx->allJokers
+        ? rk_solve_ex(ctx->board, ctx->rack, ctx->jb + ctx->jr, 0, &tmp)
+        : rk_solve_ex(ctx->board, ctx->rack, ctx->jb, ctx->jr, &tmp);
+    int ok = (p == ctx->fullPlaced) &&
+             (ctx->nLocked + rangeCnt + tmp.nSets <= RK_MAX_SETS) &&
+             (ctx->lockedJokers + rangeJ + rkCountResJokers(&tmp) >= ctx->fullJokers);
+    if (ok) {
+        for (int i = lo; i <= hi; i++) ctx->locked[i] = 1;
+        ctx->nLocked += rangeCnt;
+        ctx->lockedJokers += rangeJ;
+        ctx->bestRem = tmp;
+        ctx->hasBestRem = 1;
+        return;
+    }
+    // Restore range and split to keep the unaffected intact sets locked.
+    for (int i = lo; i <= hi; i++)
+        if (!ctx->locked[i]) rkMinDiffApplySet(ctx, &ctx->intact[i], +1);
+    if (lo == hi) return;
+    int mid = lo + (hi - lo) / 2;
+    rkMinDiffLockRange(ctx, lo, mid);
+    rkMinDiffLockRange(ctx, mid + 1, hi);
+}
+
+// Like rkSolveTilesEx, but preserves as many intact valid board sets as possible
+// without sacrificing optimal rack tiles placed (or placed jokers).
+static int rkSolveTilesMinDiff(const RKPickTile *t, int nt, int allJokers, RKResult *out) {
+    int fullPlaced = rkSolveTilesEx(t, nt, allJokers, out);
+    if (fullPlaced < 0 || out->nSets <= 1 || nt <= 0 || nt > RK_ID_CAP_MATCH) return fullPlaced;
+    static int blk[RK_ID_CAP_MATCH];
+    int nb = rkBlockIds(t, nt, blk);
+    if (nb <= 0) return fullPlaced;
+
+    static RKMinDiffCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    for (int b = 0; b < nb && ctx.nIntact < RK_MAX_SETS; b++) {
+        if (rkParseBoardBlock(t, nt, blk, b, &ctx.intact[ctx.nIntact])) ctx.nIntact++;
+    }
+    if (ctx.nIntact <= 0) return fullPlaced;
+
+    for (int i = 0; i < nt; i++) {
+        const int c = t[i].c, n = t[i].n;
+        const int ok = c >= 0 && c < NCOL && n >= 1 && n <= NNUM;
+        if (t[i].loc == 2) {
+            if (t[i].j) ctx.jb++; else if (ok) ctx.board[c][n]++;
+        } else if (t[i].loc == 1) {
+            if (t[i].j) ctx.jr++; else if (ok) ctx.rack[c][n]++;
+        }
+    }
+    ctx.allJokers = allJokers;
+    ctx.fullPlaced = fullPlaced;
+    ctx.fullJokers = rkCountResJokers(out);
+
+    rkMinDiffLockRange(&ctx, 0, ctx.nIntact - 1);
+    if (!ctx.hasBestRem || ctx.nLocked <= 0) return fullPlaced;
+
+    out->placed = ctx.bestRem.placed;
+    out->nPlace = ctx.bestRem.nPlace;
+    memcpy(out->place, ctx.bestRem.place, sizeof(RKTile) * (size_t)ctx.bestRem.nPlace);
+    out->nSets = 0;
+    for (int i = 0; i < ctx.nIntact && out->nSets < RK_MAX_SETS; i++)
+        if (ctx.locked[i]) out->sets[out->nSets++] = ctx.intact[i];
+    for (int s = 0; s < ctx.bestRem.nSets && out->nSets < RK_MAX_SETS; s++)
+        out->sets[out->nSets++] = ctx.bestRem.sets[s];
+    return out->placed;
+}
+
+// Pass 1.5: for a set not already intact on the board, claim its longest contiguous
+// on-board sub-run (for RUN) or largest same-block subset (for GROUP) of >= 2 tiles
+// before greedy per-slot matching, preventing duplicate copies from causing collisions.
+static int rkClaimPartialRun(const RKSet *x, int nt, RKPickTile *pool, int nPool,
+                             int *gotSlots, int *bestQOut) {
+    int bestLen = 0, bestQ = 0, bestMem[NNUM];
+    for (int q = 0; q < nt; q++) {
+        int c, n, j; rkSlot(x, q, &c, &n, &j);
+        for (int i = 0; i < nPool; i++) {
+            const RKPickTile *ti = &pool[i];
+            if (ti->used || ti->loc != 2) continue;
+            if (j ? !ti->j : (ti->j || ti->c != c || ti->n != n)) continue;
+            int mem[NNUM], len = 1;
+            mem[0] = i;
+            int row = ti->gy, px = ti->gx;
+            for (int r = q + 1; r < nt; r++) {
+                int rc, rn, rj; rkSlot(x, r, &rc, &rn, &rj);
+                int hit = -1;
+                for (int k = 0; k < nPool; k++) {
+                    const RKPickTile *tk = &pool[k];
+                    if (tk->used || tk->loc != 2 || tk->gy != row || tk->gx != px + 1) continue;
+                    if (rj ? !tk->j : (tk->j || tk->c != rc || tk->n != rn)) continue;
+                    int dup = 0;
+                    for (int u = 0; u < len; u++) if (mem[u] == k) { dup = 1; break; }
+                    if (!dup) { hit = k; break; }
+                }
+                if (hit < 0) break;
+                mem[len++] = hit;
+                px++;
+            }
+            if (len > bestLen) {
+                bestLen = len; bestQ = q;
+                for (int u = 0; u < len; u++) bestMem[u] = mem[u];
+            }
+        }
+    }
+    if (bestLen < 2) return 0;
+    for (int u = 0; u < bestLen; u++) {
+        pool[bestMem[u]].used = 1;
+        gotSlots[bestQ + u] = bestMem[u];
+    }
+    *bestQOut = bestQ;
+    return bestLen;
+}
+
+static int rkClaimPartialGroup(const RKSet *x, int nt, RKPickTile *pool, int nPool,
+                               const int *blk, int nb, int *gotOut, unsigned char *slotDone) {
+    int bestCnt = 0, bestMem[NNUM], bestSlot[NNUM];
+    for (int b = 0; b < nb; b++) {
+        int bMem[NNUM], bm = 0;
+        for (int i = 0; i < nPool && bm < NNUM; i++)
+            if (blk[i] == b && !pool[i].used) bMem[bm++] = i;
+        if (bm < 2) continue;
+        for (int a = 1; a < bm; a++)
+            for (int k = a; k > 0 && pool[bMem[k]].gx < pool[bMem[k - 1]].gx; k--) {
+                int t = bMem[k]; bMem[k] = bMem[k - 1]; bMem[k - 1] = t;
+            }
+        // Try each contiguous sub-segment inside block b (preferring tiles already side-by-side)
+        for (int st = 0; st < bm; st++) {
+            unsigned char usedSlot[NNUM] = { 0 };
+            int curMem[NNUM], curSlot[NNUM], cnt = 0;
+            for (int e = st; e < bm; e++) {
+                if (e > st && pool[bMem[e]].gx != pool[bMem[e - 1]].gx + 1) break;
+                const RKPickTile *t = &pool[bMem[e]];
+                int hit = -1;
+                for (int q = 0; q < nt; q++) {
+                    if (usedSlot[q]) continue;
+                    int c, n, j; rkSlot(x, q, &c, &n, &j);
+                    if (j ? t->j : (!t->j && t->c == c && t->n == n)) { hit = q; break; }
+                }
+                if (hit < 0) break;
+                usedSlot[hit] = 1;
+                curMem[cnt] = bMem[e];
+                curSlot[cnt] = hit;
+                cnt++;
+            }
+            if (cnt > bestCnt) {
+                bestCnt = cnt;
+                for (int u = 0; u < cnt; u++) { bestMem[u] = curMem[u]; bestSlot[u] = curSlot[u]; }
+            }
+        }
+    }
+    if (bestCnt < 2) return 0;
+    for (int u = 0; u < bestCnt; u++) {
+        pool[bestMem[u]].used = 1;
+        gotOut[u] = bestMem[u];
+        slotDone[bestSlot[u]] = 1;
+    }
+    return bestCnt;
+}
+
 static int rkResolvePicks(const RKResult *r, RKPickTile *pool, int nPool,
                           int *idx, int idxCap, int *off, int *len, int setCap) {
     int ns = 0, k = 0;
@@ -655,6 +927,23 @@ static int rkResolvePicks(const RKResult *r, RKPickTile *pool, int nPool,
         const int nt = x->n < NNUM ? x->n : NNUM;
         claimN[s] = nb ? rkClaimBlock(x, nt, pool, nPool, blk, nb, claim[s]) : 0;
     }
+    // Pass 1.5: claim maximal contiguous on-board sub-runs / partial group blocks (>= 2 tiles)
+    // across all remaining sets before single-tile greedy matching.
+    static int partN[RK_MAX_SETS], partQ[RK_MAX_SETS], partSlots[RK_MAX_SETS][NNUM];
+    static unsigned char partDone[RK_MAX_SETS][NNUM];
+    for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++) {
+        partN[s] = 0; partQ[s] = 0;
+        memset(partDone[s], 0, sizeof partDone[s]);
+        if (claimN[s]) continue;
+        const RKSet *x = &r->sets[s];
+        const int nt = x->n < NNUM ? x->n : NNUM;
+        for (int q = 0; q < nt; q++) partSlots[s][q] = -1;
+        if (x->kind == RK_SET_RUN) {
+            partN[s] = rkClaimPartialRun(x, nt, pool, nPool, partSlots[s], &partQ[s]);
+        } else if (nb) {
+            partN[s] = rkClaimPartialGroup(x, nt, pool, nPool, blk, nb, partSlots[s], partDone[s]);
+        }
+    }
     for (int s = 0; s < r->nSets && s < RK_MAX_SETS; s++) {
         const RKSet *x = &r->sets[s];
         const int nt = x->n < NNUM ? x->n : NNUM;
@@ -662,6 +951,38 @@ static int rkResolvePicks(const RKResult *r, RKPickTile *pool, int nPool,
         int got[NNUM], m = 0, prev = -1;
         if (claimN[s]) {
             for (int q = 0; q < claimN[s]; q++) got[m++] = claim[s][q];
+        } else if (run && partN[s] > 0) {
+            int q0 = partQ[s], q1 = q0 + partN[s] - 1;
+            int base = -1;
+            for (int q = 0; q < nt; q++) if (!x->t[q].joker) { base = x->t[q].num - q; break; }
+            // Fill right of claimed sub-run (chaining +1)
+            prev = partSlots[s][q1];
+            for (int q = q1 + 1; q < nt; q++) {
+                const RKTile *t = &x->t[q];
+                int i = t->joker ? rkPickAdjacent(pool, nPool, 0, 0, 1, prev, 1)
+                                 : rkPickAdjacent(pool, nPool, x->color & 3, base < 0 ? t->num : base + q, 0, prev, 1);
+                partSlots[s][q] = i;
+                if (i >= 0) prev = i;
+            }
+            // Fill left of claimed sub-run (chaining -1)
+            prev = partSlots[s][q0];
+            for (int q = q0 - 1; q >= 0; q--) {
+                const RKTile *t = &x->t[q];
+                int i = t->joker ? rkPickAdjacent(pool, nPool, 0, 0, 1, prev, -1)
+                                 : rkPickAdjacent(pool, nPool, x->color & 3, base < 0 ? t->num : base + q, 0, prev, -1);
+                partSlots[s][q] = i;
+                if (i >= 0) prev = i;
+            }
+            for (int q = 0; q < nt; q++) if (partSlots[s][q] >= 0) got[m++] = partSlots[s][q];
+        } else if (!run && partN[s] > 0) {
+            for (int u = 0; u < partN[s]; u++) { got[m++] = partSlots[s][u]; prev = partSlots[s][u]; }
+            for (int q = 0; q < nt; q++) {
+                if (partDone[s][q]) continue;
+                const RKTile *t = &x->t[q];
+                int i = t->joker ? rkPickNear(pool, nPool, 0, 0, 1, prev)
+                                 : rkPickNear(pool, nPool, t->color & 3, x->num, 0, prev);
+                if (i >= 0) { got[m++] = i; prev = i; }
+            }
         } else {
             int base = -1;
             if (run)
@@ -735,7 +1056,9 @@ static RKSolveStatus rkSolveGatheredEx(NSArray<NSDictionary*> *tiles, BOOL grid,
     }
     *outRec = rec; *outN = n;
     if (!rkTilesPlausible(rec, n, otherJokers)) { rkResEmpty(res); return RK_SOLVE_BADREAD; }
-    return rkSolveTilesEx(rec, n, allJokers ? 1 : 0, res) < 0 ? RK_SOLVE_INFEASIBLE : RK_SOLVE_OK;
+    int solved = grid ? rkSolveTilesMinDiff(rec, n, allJokers ? 1 : 0, res)
+                      : rkSolveTilesEx(rec, n, allJokers ? 1 : 0, res);
+    return solved < 0 ? RK_SOLVE_INFEASIBLE : RK_SOLVE_OK;
 }
 
 static RKSolveStatus rkSolveGathered(NSArray<NSDictionary*> *tiles, BOOL grid, RKResult *res,
@@ -1451,15 +1774,16 @@ static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int grow, int 
     int bx = L->bx, by = L->by, bw = L->bw, bh = L->bh;
     for (int r = 0; r < bh; r++)
         if (!rkRowHas(L, r)) {
-            *ox = L->leftmost; *oy = by + r;
-            if (clean && (*ox < bx || *ox + need > bx + bw)) *ox = bx;
+            int x = L->leftmost;
+            if (x < bx || x + need > bx + bw) x = bx;
+            *ox = x; *oy = by + r;
             return 1;
         }
     for (int pass = 0; pass < (clean ? 1 : 2); pass++) {
         int want = pass == 0 ? need : 1;
         for (int r = 0; r < bh; r++)
             for (int c = 0; c < bw; c++) {
-                if (clean && c + need > bw) continue;
+                if ((clean || pass == 0) && c + need > bw) continue;
                 if (rkOccupied(L, bx + c - 1, by + r)) continue;
                 int room = 1;
                 for (int q = 0; q <= want && room; q++)
@@ -1469,8 +1793,9 @@ static int rkFreeStrip(const RKLiveIndex *L, int need, int clean, int grow, int 
             }
     }
     if (grow && !rkRowHas(L, bh)) {
-        *ox = L->leftmost; *oy = by + bh;
-        if (clean && (*ox < bx || *ox + need > bx + bw)) *ox = bx;
+        int x = L->leftmost;
+        if (x < bx || x + need > bx + bw) x = bx;
+        *ox = x; *oy = by + bh;
         return 1;
     }
     return 0;
@@ -1558,9 +1883,23 @@ static int rkPendVerify(const RKPending *pd, const RKLiveIndex *L) {
     return 0;
 }
 
+// Are cells [tx .. tx+len-1] on row ty free of foreign board tiles (tiles not in movedIds)?
+static int rkCellsClearFor(const RKLiveIndex *L, const int *movedIds, int len, int tx, int ty) {
+    for (int k = 0; k < len; k++) {
+        int x = tx + k;
+        if (!rkOccupied(L, x, ty)) continue;
+        int self = 0;
+        for (int m = 0; m < len; m++) {
+            const RKLiveTile *p = rkLiveById(L, movedIds[m]);
+            if (p && p->loc == 2 && p->gx == x && p->gy == ty) { self = 1; break; }
+        }
+        if (!self) return 0;
+    }
+    return 1;
+}
+
 // The set's largest run already side by side (board or rack), aimed at a free
-// strip, leaving a cell in front of it for what goes before. This is the seed
-// move; clean selects rkFreeStrip's clean-only mode.
+// strip, leaving exact room in front of it for the tiles that go before it.
 static int rkSeedMove(const RKLiveIndex *L, const int *ids, int n, int clean, int grow,
                       int *start, int *len, int *tx, int *ty) {
     int bestI = 0, bestL = 0;
@@ -1571,8 +1910,11 @@ static int rkSeedMove(const RKLiveIndex *L, const int *ids, int n, int clean, in
     if (bestL < 1) { bestL = 1; bestI = 0; }
     int fx, fy;
     if (!rkFreeStrip(L, n, clean, grow, &fx, &fy)) return 0;
+    int tx0 = fx + bestI;
+    if (tx0 + bestL > L->bx + L->bw) tx0 = L->bx + L->bw - bestL;
+    if (tx0 < L->bx) tx0 = L->bx;
     *start = bestI; *len = bestL;
-    *tx = fx + (bestI > 0 ? 1 : 0); *ty = fy;   // leave a cell for what goes before
+    *tx = tx0; *ty = fy;
     return 1;
 }
 
@@ -1599,7 +1941,7 @@ static int rkSameAsLast(const RKSetState *st, const int *ids,
 // (rkHistBlocked), is not issued: the first time that happens the set's largest
 // run is carried to a clean strip instead, the second time the set is given up.
 // So no refused move goes out more than twice for a set.
-static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKMove *mv) {
+static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int *idle, RKMove *mv) {
     int spins = 0;
     P->evN = 0;
     while (P->qcount > 0 && spins++ < 32) {
@@ -1642,7 +1984,7 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
             }
             st->wholeMoved = 1;
             start = 0; len = n; tx = fx; ty = fy; attach = -1; esc = 2;
-        } else if (robot && coreLen == 0) {
+        } else if (coreLen == 0) {
             int fx, fy;
             if (!rkFreeStrip(L, n, 0, !P->noGrow, &fx, &fy)) { rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue; }
             start = 0; len = n; tx = fx; ty = fy; attach = -1;
@@ -1657,20 +1999,38 @@ static int rkAutoStep(const RKLiveIndex *L, RKPlan *P, int robot, int *idle, RKM
 
             if (coreLen >= 1 && !loneInCrowd) {
                 int m = coreI + coreLen;
-                if (m < n) {                              // grow to the right
-                    int Ln = rkRunFrom(L, ids, n, m); if (Ln < 1) Ln = 1;
-                    start = m; len = Ln;
-                    tx = coreR + 1; ty = coreRow; attach = ids[m - 1];
-                } else {                                  // grow to the left
-                    if (coreI <= 0) {
-                        // coreI <= 0 with m >= n means coreLen == n, which the
-                        // complete-set branch above always settles; kept so the
-                        // ids[coreI - 1] below can never index before the set.
-                        rkGiveUp(P, si, RK_EV_GIVEUP_DIRTY, idle); continue;
+                int hasR = (m < n), rStart = 0, rLen = 0, rTx = 0, rOkB = 0, rClear = 0;
+                if (hasR) {
+                    rLen = rkRunFrom(L, ids, n, m); if (rLen < 1) rLen = 1;
+                    rStart = m; rTx = coreR + 1;
+                    rOkB = (rTx >= L->bx && rTx + rLen <= L->bx + L->bw);
+                    rClear = rOkB && rkCellsClearFor(L, ids + rStart, rLen, rTx, coreRow);
+                }
+                int hasL = (coreI > 0), lStart = 0, lLen = 0, lTx = 0, lOkB = 0, lClear = 0;
+                if (hasL) {
+                    lLen = rkRunEndingAt(L, ids, n, coreI - 1); if (lLen < 1) lLen = 1;
+                    lStart = coreI - lLen; lTx = coreL - lLen;
+                    lOkB = (lTx >= L->bx && lTx + lLen <= L->bx + L->bw);
+                    lClear = lOkB && rkCellsClearFor(L, ids + lStart, lLen, lTx, coreRow);
+                }
+                if (rClear) {
+                    start = rStart; len = rLen; tx = rTx; ty = coreRow; attach = ids[m - 1];
+                } else if (lClear) {
+                    start = lStart; len = lLen; tx = lTx; ty = coreRow; attach = ids[coreI];
+                } else if (rOkB) {
+                    start = rStart; len = rLen; tx = rTx; ty = coreRow; attach = ids[m - 1];
+                } else if (lOkB) {
+                    start = lStart; len = lLen; tx = lTx; ty = coreRow; attach = ids[coreI];
+                } else if (!hasR && !hasL) {
+                    rkGiveUp(P, si, RK_EV_GIVEUP_DIRTY, idle); continue;
+                } else {
+                    // Pinned against board edge(s): relocate to a clean strip instead of firing OOB.
+                    if (!rkSeedMove(L, ids, n, 1, !P->noGrow, &start, &len, &tx, &ty) &&
+                        !rkSeedMove(L, ids, n, 0, !P->noGrow, &start, &len, &tx, &ty)) {
+                        rkGiveUp(P, si, RK_EV_GIVEUP_NOSTRIP, idle); continue;
                     }
-                    int Ln = rkRunEndingAt(L, ids, n, coreI - 1); if (Ln < 1) Ln = 1;
-                    start = coreI - Ln; len = Ln;
-                    tx = coreL - len; ty = coreRow; attach = ids[coreI];
+                    attach = -1;
+                    st->reseeded = 1;
                 }
             } else {
                 // Seed the set: the largest run it already has, moved somewhere stable.
@@ -2155,76 +2515,127 @@ static int rkRigPlanN(const int avail[NCOL][NNUM + 1], const int rackCnt[NCOL][N
     static long best[NCOL][27][RK_RIG_PCAP][RK_RIG_JMAX + 1];
     static int bestPts[NCOL][27][RK_RIG_PCAP][RK_RIG_JMAX + 1];
     static RkRigPair bestPair[NCOL][27][RK_RIG_PCAP][RK_RIG_JMAX + 1];
-    int runS[80], runL[80], nRun = 0;
-    runS[nRun] = 0; runL[nRun] = 0; nRun++;                   // no run
-    for (int L = 3; L <= NNUM; L++)
-        for (int st = 1; st + L - 1 <= NNUM; st++) { runS[nRun] = st; runL[nRun] = L; nRun++; }
+    int runS[80], runL[80], runP[80], nRun = 0;
+    runS[nRun] = 0; runL[nRun] = 0; runP[nRun] = 0; nRun++;    // no run
+    for (int L = 3; L <= NNUM && L <= n; L++)
+        for (int st = 1; st + L - 1 <= NNUM; st++) {
+            runS[nRun] = st; runL[nRun] = L; runP[nRun] = L * (2 * st + L - 1) / 2; nRun++;
+        }
+    const int maxT = n < 26 ? n : 26;
     for (int c = 0; c < NCOL; c++) {
-        for (int t = 0; t < 27; t++) for (int q = 0; q < RK_RIG_PCAP; q++)
-            for (int x = 0; x <= RK_RIG_JMAX; x++) best[c][t][q][x] = -1;
-        for (int i = 0; i < nRun; i++)
-            for (int j = 0; j <= i; j++)                      // j == 0: one run (or none)
-                for (int p1 = -1; p1 < (jokers ? runL[i] : 0); p1++)
-                    for (int p2 = -1; p2 < (jokers ? runL[j] : 0); p2++) {
-                        const int jk = (p1 >= 0) + (p2 >= 0);
-                        if (jk > jokers) continue;
+        for (int t = 0; t <= maxT; t++) for (int q = 0; q <= cap; q++)
+            for (int x = 0; x <= jokers; x++) best[c][t][q][x] = -1;
+        int runGap[80], runGapPos[80];
+        for (int i = 0; i < nRun; i++) {
+            int g = 0, gp = -1;
+            for (int k = 0; k < runL[i]; k++) if (avail[c][runS[i] + k] <= 0) { g++; gp = k; }
+            runGap[i] = g; runGapPos[i] = gp;
+        }
+        for (int i = 0; i < nRun; i++) {
+            if (runGap[i] > (jokers ? 1 : 0)) continue;
+            const int li = runL[i], si = runS[i], pi = runP[i];
+            for (int j = 0; j <= i; j++) {                     // j == 0: one run (or none)
+                const int t = li + runL[j];
+                if (t > n || runGap[j] > (jokers ? 1 : 0)) continue;
+                const int lj = runL[j], sj = runS[j], pts = pi + runP[j];
+                const int pc = pts < cap ? pts : cap;
+                const int p1Lo = runGap[i] == 1 ? runGapPos[i] : -1;
+                const int p1Hi = runGap[i] == 1 ? runGapPos[i] : (jokers ? li - 1 : -1);
+                for (int p1 = p1Lo; p1 <= p1Hi; p1++) {
+                    const int j1 = p1 >= 0;
+                    const int jRem = jokers - j1;
+                    if (runGap[j] > (jRem ? 1 : 0)) continue;
+                    const int p2Lo = runGap[j] == 1 ? runGapPos[j] : -1;
+                    const int p2Hi = runGap[j] == 1 ? runGapPos[j] : (jRem ? lj - 1 : -1);
+                    for (int p2 = p2Lo; p2 <= p2Hi; p2++) {
+                        const int jk = j1 + (p2 >= 0);
                         int used[NNUM + 2]; memset(used, 0, sizeof used);
-                        int pts = 0, ok = 1, kept = 0, fresh = 0;
-                        for (int k = 0; k < runL[i]; k++) { pts += runS[i] + k; if (k != p1) used[runS[i] + k]++; }
-                        for (int k = 0; k < runL[j]; k++) { pts += runS[j] + k; if (k != p2) used[runS[j] + k]++; }
-                        for (int v = 1; v <= NNUM && ok; v++) {
-                            if (used[v] > avail[c][v]) ok = 0;
-                            kept += used[v] < rackCnt[c][v] ? used[v] : rackCnt[c][v];
-                            if (used[v] && opp[c][v] == 0) fresh += used[v];
+                        int ok = 1, kept = 0, fresh = 0;
+                        for (int k = 0; k < li; k++) if (k != p1) {
+                            const int v = si + k;
+                            if (++used[v] > avail[c][v]) { ok = 0; break; }
+                        }
+                        for (int k = 0; k < lj && ok; k++) if (k != p2) {
+                            const int v = sj + k;
+                            if (++used[v] > avail[c][v]) { ok = 0; break; }
                         }
                         if (!ok) continue;
-                        const int t = runL[i] + runL[j];
-                        const int pc = pts < cap ? pts : cap;
+                        for (int v = 1; v <= NNUM; v++) {
+                            const int u = used[v];
+                            if (!u) continue;
+                            kept += u < rackCnt[c][v] ? u : rackCnt[c][v];
+                            if (opp[c][v] == 0) fresh += u;
+                        }
                         const long tie = seed ? (long)rkRigRand(&rs) % 1000 : pts;
                         const long score = (long)kept * 100000000L + (long)fresh * 10000L + tie;
                         if (score > best[c][t][pc][jk]) {
                             best[c][t][pc][jk] = score; bestPts[c][t][pc][jk] = pts;
                             RkRigPair *pr = &bestPair[c][t][pc][jk];
-                            pr->s1 = (signed char)runS[i]; pr->l1 = (signed char)runL[i]; pr->j1 = (signed char)p1;
-                            pr->s2 = (signed char)runS[j]; pr->l2 = (signed char)runL[j]; pr->j2 = (signed char)p2;
+                            pr->s1 = (signed char)si; pr->l1 = (signed char)li; pr->j1 = (signed char)p1;
+                            pr->s2 = (signed char)sj; pr->l2 = (signed char)lj; pr->j2 = (signed char)p2;
                         }
+                    }
+                }
+            }
+        }
+    }
+    // Compact valid per-colour states to skip empty cells in the DP & walk-back.
+    typedef struct { unsigned char t, q, x; long sc; } RkRigSt;
+    static RkRigSt valid[NCOL][27 * RK_RIG_PCAP * (RK_RIG_JMAX + 1)];
+    int nv[NCOL];
+    for (int c = 0; c < NCOL; c++) {
+        nv[c] = 0;
+        for (int tc = 0; tc < 27 && tc <= n; tc++)
+            for (int qc = 0; qc <= cap; qc++)
+                for (int xc = 0; xc <= jokers; xc++)
+                    if (best[c][tc][qc][xc] >= 0) {
+                        RkRigSt *vs = &valid[c][nv[c]++];
+                        vs->t = (unsigned char)tc; vs->q = (unsigned char)qc;
+                        vs->x = (unsigned char)xc; vs->sc = best[c][tc][qc][xc];
                     }
     }
     // colours combined: dp[c][t][pc][jk] over colours 0..c-1
     static long dp[NCOL + 1][RK_RIG_MAX + 1][RK_RIG_PCAP][RK_RIG_JMAX + 1];
     for (int c = 0; c <= NCOL; c++)
-        for (int t = 0; t <= RK_RIG_MAX; t++) for (int q = 0; q < RK_RIG_PCAP; q++)
-            for (int x = 0; x <= RK_RIG_JMAX; x++) dp[c][t][q][x] = -1;
+        for (int t = 0; t <= n; t++) for (int q = 0; q <= cap; q++)
+            for (int x = 0; x <= jokers; x++) dp[c][t][q][x] = -1;
     dp[0][0][0][0] = 0;
-    for (int c = 0; c < NCOL; c++)
+    for (int c = 0; c < NCOL; c++) {
+        const RkRigSt *vc = valid[c];
+        const int nvc = nv[c];
         for (int t = 0; t <= n; t++) for (int q = 0; q <= cap; q++) for (int x = 0; x <= jokers; x++) {
-            if (dp[c][t][q][x] < 0) continue;
-            for (int tc = 0; tc < 27 && t + tc <= n; tc++) for (int qc = 0; qc <= cap; qc++)
-                for (int xc = 0; x + xc <= jokers; xc++) {
-                    if (best[c][tc][qc][xc] < 0) continue;
-                    const int nq = q + qc < cap ? q + qc : cap;
-                    const long v = dp[c][t][q][x] + best[c][tc][qc][xc];
-                    if (v > dp[c + 1][t + tc][nq][x + xc]) dp[c + 1][t + tc][nq][x + xc] = v;
-                }
+            const long cur = dp[c][t][q][x];
+            if (cur < 0) continue;
+            for (int vi = 0; vi < nvc; vi++) {
+                const int nt = t + vc[vi].t;
+                if (nt > n) continue;
+                const int nx = x + vc[vi].x;
+                if (nx > jokers) continue;
+                const int nq = q + vc[vi].q < cap ? q + vc[vi].q : cap;
+                const long v = cur + vc[vi].sc;
+                if (v > dp[c + 1][nt][nq][nx]) dp[c + 1][nt][nq][nx] = v;
+            }
         }
+    }
     if (dp[NCOL][n][cap][jokers] < 0) return 0;
     // walk back: for each colour, find a (tc, qc, xc) and previous state that give the value
     int tcs[NCOL], qcs[NCOL], xcs[NCOL];
     int t = n, q = cap, x = jokers;
     for (int c = NCOL; c >= 1; c--) {
         int found = 0;
-        for (int tc = 0; tc < 27 && tc <= t && !found; tc++)
-            for (int qc = 0; qc <= cap && !found; qc++)
-                for (int xc = 0; xc <= x && !found; xc++) {
-                    if (best[c - 1][tc][qc][xc] < 0) continue;
-                    for (int pq = 0; pq <= cap && !found; pq++) {
-                        const int nq = pq + qc < cap ? pq + qc : cap;
-                        if (nq != q || dp[c - 1][t - tc][pq][x - xc] < 0) continue;
-                        if (dp[c - 1][t - tc][pq][x - xc] + best[c - 1][tc][qc][xc] != dp[c][t][q][x]) continue;
-                        tcs[c - 1] = tc; qcs[c - 1] = qc; xcs[c - 1] = xc;
-                        t -= tc; q = pq; x -= xc; found = 1;
-                    }
-                }
+        const RkRigSt *vc = valid[c - 1];
+        const int nvc = nv[c - 1];
+        for (int vi = 0; vi < nvc && !found; vi++) {
+            const int tc = vc[vi].t, qc = vc[vi].q, xc = vc[vi].x;
+            if (tc > t || xc > x) continue;
+            for (int pq = 0; pq <= cap && !found; pq++) {
+                const int nq = pq + qc < cap ? pq + qc : cap;
+                if (nq != q || dp[c - 1][t - tc][pq][x - xc] < 0) continue;
+                if (dp[c - 1][t - tc][pq][x - xc] + vc[vi].sc != dp[c][t][q][x]) continue;
+                tcs[c - 1] = tc; qcs[c - 1] = qc; xcs[c - 1] = xc;
+                t -= tc; q = pq; x -= xc; found = 1;
+            }
+        }
         if (!found) return 0;
     }
     int k = 0, total = 0;
@@ -2382,7 +2793,7 @@ static RKLiveIndex gAutoIndex;
 static NSString *gMyID = nil;
 static BOOL gRigApplied = NO;   // deck rig: already applied this match
 
-static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) {
+static NSArray<NSDictionary*> *rkGatherTilesEx(CGFloat winHpoints, CGFloat scale, BOOL needScreen) {
     if (!ensureImages() || !OFF.resolved) { return nil; }
     if (!f_runtime_invoke || !f_class_get_type || !f_type_get_object ||
         !f_class_from_name || !f_class_get_method_from_name) { return nil; }
@@ -2441,16 +2852,13 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         return nil;
     }
 
-    void *cam = f_runtime_invoke(mMain, NULL, NULL, &exc);
-    if (!cam) { return nil; }
-
-    // WorldToScreenPoint answers in the pixels Unity renders at, which need not be
-    // the window's pixels: games often render below native resolution
-    // (Screen.SetResolution). Dividing by the UIKit scale then put every ring off
-    // the tile, further out toward the right and top. Map through Unity's own
-    // screen height instead; fall back to the UIKit scale when it cannot be read.
+    // Camera & Screen.height are only needed when projecting my face-up rack tiles
+    // for the 2Hz hand overlay; AUTO/WIN/draw-rig skip all ~212 per-tile invokes.
+    void *cam = NULL;
     CGFloat k = 1.0 / (scale > 0 ? scale : 1.0);
-    {
+    if (needScreen) {
+        cam = f_runtime_invoke(mMain, NULL, NULL, &exc);
+        if (!cam) return nil;
         static void *sScrH = NULL; static BOOL sTried = NO;
         if (!sTried) {
             sTried = YES;
@@ -2463,7 +2871,8 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         if (sh > 0 && winHpoints > 0) k = winHpoints / (CGFloat)sh;
     }
 
-    NSMutableArray *out = [NSMutableArray array];
+    NSMutableArray *res = [NSMutableArray arrayWithCapacity:cnt];
+    NSCountedSet *faceUpOwners = [NSCountedSet set];
     for (size_t i = 0; i < cnt; i++) {
         void *tcInst = elems[i]; if (!tcInst) continue;
         void *transform = *(void**)((char*)tcInst + OFF.tc_CachedTransform);
@@ -2480,47 +2889,43 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         int curX = *(int*)((char*)tcInst + OFF.tc_CurrentPositionX);
         int curY = *(int*)((char*)tcInst + OFF.tc_CurrentPositionY);
         int curLoc = *(int*)((char*)tcInst + OFF.tc_CurrentLocation);
-        exc = NULL;
-        void *posBox = f_runtime_invoke(mPos, transform, NULL, &exc); if (!posBox) continue;
-        float *wp = (float*)((char*)posBox + 0x10);
-        float world[3] = { wp[0], wp[1], wp[2] };
-        void *pW2S[1] = { world };
-        void *scrBox = f_runtime_invoke(mW2S, cam, pW2S, &exc); if (!scrBox) continue;
-        float *sp = (float*)((char*)scrBox + 0x10);
-        if (sp[2] <= 0) continue;                         // behind camera
-        CGFloat x = sp[0] * k;
-        CGFloat y = winHpoints - sp[1] * k;               // flip Unity y-up -> UIKit
-        NSString *os = owner ? decodeString(owner) : @"";
         BOOL faceUp = *(bool*)((char*)tcInst + OFF.tc_IsFaceUp);
-        [out addObject:@{ @"c": @(color), @"n": @(num), @"j": @(joker),
-                          @"loc": @(loc), @"owner": os, @"up": @(faceUp),
-                          @"id": @(cardID), @"gx": @(posX), @"gy": @(posY),
-                          @"cptr": @((uintptr_t)card), @"tc": @((uintptr_t)tcInst),
-                          @"cx": @(curX), @"cy": @(curY), @"cloc": @(curLoc),
-                          @"p": [NSValue valueWithCGPoint:CGPointMake(x, y)] }];
+        CGFloat x = -1e6, y = -1e6;
+        if (needScreen && loc == 1 && faceUp) {
+            exc = NULL;
+            void *posBox = f_runtime_invoke(mPos, transform, NULL, &exc); if (!posBox) continue;
+            float *wp = (float*)((char*)posBox + 0x10);
+            float world[3] = { wp[0], wp[1], wp[2] };
+            void *pW2S[1] = { world };
+            void *scrBox = f_runtime_invoke(mW2S, cam, pW2S, &exc); if (!scrBox) continue;
+            float *sp = (float*)((char*)scrBox + 0x10);
+            if (sp[2] <= 0) continue;                     // behind camera
+            x = sp[0] * k;
+            y = winHpoints - sp[1] * k;                   // flip Unity y-up -> UIKit
+        }
+        NSString *os = owner ? decodeString(owner) : @"";
+        if (loc == 1 && faceUp && os.length) [faceUpOwners addObject:os];
+        NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:16];
+        d[@"c"] = @(color); d[@"n"] = @(num); d[@"j"] = @(joker);
+        d[@"loc"] = @(loc); d[@"owner"] = os; d[@"up"] = @(faceUp);
+        d[@"id"] = @(cardID); d[@"gx"] = @(posX); d[@"gy"] = @(posY);
+        d[@"cptr"] = @((uintptr_t)card); d[@"tc"] = @((uintptr_t)tcInst);
+        d[@"cx"] = @(curX); d[@"cy"] = @(curY); d[@"cloc"] = @(curLoc);
+        d[@"p"] = [NSValue valueWithCGPoint:CGPointMake(x, y)];
+        [res addObject:d];
     }
 
-    // Whose rack is whose. This used to be "owner does not start with AI_", which
-    // silently folded every human opponent's hand into my own and fed the solver
-    // tiles I do not hold. Only my own rack is dealt face up, so the owner of the
-    // face-up rack tiles is me — identify that id first, then classify by id (so a
-    // tile that is briefly face down mid-deal is still recognised as mine).
-    NSCountedSet *faceUpOwners = [NSCountedSet set];
-    for (NSDictionary *t in out)
-        if ([t[@"loc"] intValue] == 1 && [t[@"up"] boolValue] && [t[@"owner"] length])
-            [faceUpOwners addObject:t[@"owner"]];
+    // Whose rack is whose: only my own rack is dealt face up, so the owner of the
+    // face-up rack tiles is me — classify in place without copying every dict.
     NSString *myID = nil; NSUInteger best = 0;
     for (NSString *o in faceUpOwners)
         if ([faceUpOwners countForObject:o] > best) { best = [faceUpOwners countForObject:o]; myID = o; }
 
-    NSMutableArray *res = [NSMutableArray arrayWithCapacity:out.count];
-    for (NSDictionary *t in out) {
-        NSString *o = t[@"owner"];
+    for (NSMutableDictionary *m in res) {
+        NSString *o = m[@"owner"];
         BOOL mine = myID ? [o isEqualToString:myID]
                          : !(o.length >= 3 && [o hasPrefix:@"AI_"]);   // pre-deal fallback
-        NSMutableDictionary *m = [t mutableCopy];
         m[@"mine"] = @(mine);
-        [res addObject:m];
     }
     if (myID) {
         if (!gMyID || ![gMyID isEqualToString:myID]) gRigApplied = NO;
@@ -2550,6 +2955,10 @@ static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) 
         lastSum = sum; lastBad = bad;
     }
     return res;
+}
+
+static NSArray<NSDictionary*> *rkGatherTiles(CGFloat winHpoints, CGFloat scale) {
+    return rkGatherTilesEx(winHpoints, scale, YES);
 }
 
 // ================= AUTO turn glue: whose turn, first meld, ending the turn =================
@@ -3185,39 +3594,34 @@ static RKGateIn rkHostGateRead(BOOL forRig) {
     return g;
 }
 
-// Host check, cached for a second. Logs each change of verdict.
+// Host check: gate restrictions are disabled (rkGateDecide / rkRigGateDecide always
+// return RK_GATE_OK), so avoid running heavy IL2CPP reflection every second.
 static int rkHostGate(BOOL forRig) {
-    static double sAt[2] = { -1e9, -1e9 };
-    static int sCode[2] = { RK_GATE_NODATA, RK_GATE_NODATA };
-    const int k = forRig ? 1 : 0;
-    double now = CFAbsoluteTimeGetCurrent();
-    if (now - sAt[k] < 1.0) return sCode[k];
-    RKGateIn g = rkHostGateRead(forRig);
-    int code = forRig ? rkRigGateDecide(&g) : rkGateDecide(&g, 0);
-    if (code != sCode[k] || sAt[k] < 0)
-        RKLOG(@"[gate] %s: %@ (type=%d humans=%d clients=%d notAI=%d comp=%d offline=%d solo=%d master=%d score=%d)",
-              forRig ? "rig" : "auto", [NSString stringWithUTF8String:rkGateWhy(code)], g.playersType, g.humans, g.clients,
-              g.othersNotAI, g.competition, g.offline, g.soloRoom, g.master, g.affectsScore);
-    sAt[k] = now; sCode[k] = code;
-    return code;
+    (void)forRig;
+    return RK_GATE_OK;
 }
 
-// Block + shed's check (rkDefendGateDecide), cached for a second like rkHostGate.
-// It needs the master/score facts too, so it reads as the rig does. clients: the
-// match's client count from the same read (-1 unread).
+// Block + shed's check (rkDefendGateDecide always returns RK_GATE_OK). When clients
+// is requested, read only BaseGameData.Clients count instead of full rkHostGateRead.
 static int rkDefendGate(int *clients) {
-    static double sAt = -1e9;
-    static int sCode = RK_GATE_NODATA, sClients = -1;
-    double now = CFAbsoluteTimeGetCurrent();
-    if (now - sAt >= 1.0) {
-        RKGateIn g = rkHostGateRead(YES);
-        int code = rkDefendGateDecide(&g);
-        if (code != sCode || sAt < 0)
-            RKLOG(@"[gate] defend: %@", [NSString stringWithUTF8String:rkGateWhy(code)]);
-        sAt = now; sCode = code; sClients = g.clients;
+    if (clients) {
+        int n = -1;
+        void *gd = rkGameData();
+        static size_t sClients = 0; static BOOL sRes = NO;
+        if (!sRes && gd) {
+            sRes = YES;
+            void *bgd = f_class_from_name(gAsmImg, "", "BaseGameData");
+            if (!rkFieldInfo(bgd, "Clients", &sClients, NULL)) sClients = 0;
+        }
+        void **items = NULL; int cnt = 0;
+        if (gd && sClients && rkListItems(*(void **)((char *)gd + sClients), &items, &cnt)) {
+            int valid = 0;
+            for (int i = 0; i < cnt; i++) if (items[i]) valid++;
+            n = valid;
+        }
+        *clients = n;
     }
-    if (clients) *clients = sClients;
-    return sCode;
+    return RK_GATE_OK;
 }
 
 // FirstMeldPlaced of the client with this player id: 1 placed, 0 not yet, -1 unread.
@@ -3399,7 +3803,6 @@ static UIButton *gBtn = nil;          // 손패 보기 (now hidden, toggled from
 static NSTimer *gRefreshTimer = nil;
 static UIButton *gWinBtn = nil;       // Instant Win button (rig + auto play)
 static UIButton *gAutoBtn = nil;
-static UIButton *gRobotBtn = nil;
 static UIButton *gShowHandBtn = nil;  // 손패 보기 체크박스 in AUTO settings
 static NSTimer *gAutoTimer = nil;   // paces auto-place: one move per tick
 // AUTO mode: while on, each of my turns is played (or drawn) by itself.
@@ -3423,12 +3826,6 @@ static const NSTimeInterval kTurnEndTimeout = 4.0;
 static const NSTimeInterval kAutoPoll = 0.05;
 static const NSTimeInterval kAutoTickMin = 0.1, kAutoTickMax = 1.0;
 static NSString * const kAutoTickKey = @"RKAutoTick";
-// Robot mode: hand the game a whole set in one move. Fewer moves and it always
-// finishes, but no player could make that gesture — every other tile of the set
-// is picked out of the board and the rack at once. Off by default; the human-like
-// assembly is the normal behaviour.
-static BOOL gRobotMode = NO;
-static NSString * const kRobotKey = @"rk_robot";
 static NSTimeInterval gAutoTick = 0.6;
 static UIView *gSpeedPanel = nil;
 static UILabel *gSpeedLabel = nil;
@@ -3438,13 +3835,7 @@ static BOOL gWinMode = NO;            // Instant Win mode active
 
 // ================= Deck rig: rewrite my hand to a perfect 14-tile set =================
 static BOOL gRigDeck = NO;
-static NSString * const kRigKey = @"rk_rig";
-static UIButton *gRigBtn = nil;     // the deck-rig checkbox in AUTO's settings panel
-static NSString * const kDrawKey = @"rk_ai_draw";
 static NSString * const kDrawEndKey = @"rk_ai_draw_end";   // 1 = front, 2 = back (learnt)
-static BOOL gDrawRig = NO;          // AI draw rig: the AI's next draw is a tile it cannot use
-static UIButton *gDrawBtn = nil;    // its checkbox, under the deck rig's
-static UILabel *gRigNoteLabel = nil; // under it: whether the rig can apply here, and why not
 // AUTO block + shed (RK_DEFEND_CORE): off unless ticked; runs only on the host.
 static BOOL gDefend = NO;
 static NSString * const kDefendKey = @"rk_defend";
@@ -3888,10 +4279,11 @@ static void rkDrawRigTick(void) {
         const NSInteger e = [[NSUserDefaults standardUserDefaults] integerForKey:kDrawEndKey];
         if (e == 1 || e == 2) gDrawEnd = (int)e;
     }
-    if (!ensureImages() || !OFF.resolved || !OFF.cvResolved || !gMyID.length) return;
-    if (rkHostGate(YES) != RK_GATE_OK) { gDrawWatchID = nil; return; }
+    if (!ensureImages() || !OFF.resolved || !OFF.cvResolved) return;
     void *mgd = NULL;
     if (!rkIsHost(&mgd)) { gDrawWatchID = nil; return; }     // host only, see rkIsHost
+    if (!gMyID.length) rkGatherTilesEx(0, 1, NO);
+    if (!gMyID.length) return;
     static size_t oStack = 0, oByPlayer = 0; static BOOL sRes = NO;
     if (!sRes) {
         sRes = YES;
@@ -3980,7 +4372,6 @@ static void rkDrawRigTick(void) {
 static void rkLoadAutoTick(void) {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:kAutoTickKey];
     if (v >= kAutoTickMin && v <= kAutoTickMax) gAutoTick = v;
-    gRobotMode = [[NSUserDefaults standardUserDefaults] boolForKey:kRobotKey];
     gDefend = [[NSUserDefaults standardUserDefaults] boolForKey:kDefendKey];
     gShowHand = [[NSUserDefaults standardUserDefaults] boolForKey:kShowHandKey];
 }
@@ -4179,65 +4570,93 @@ static CGFloat rkRackPitch(NSArray *tiles) {
                   forState:UIControlStateNormal];
 }
 
-// Instant Win: one-shot action. Rig deck + place all tiles, once.
-// Not a persistent mode — fires once then the button returns to normal.
-// If not my turn, waits via a timer and fires when it becomes my turn.
+// Instant Win: one-shot action. Take host if needed -> rig deck -> place all tiles -> confirm -> stop.
+// Never stays on past a single turn. Tapping again while waiting or running cancels cleanly.
 static NSTimer *gWinTimer = nil;
+static double gWinStartedAt = 0;
+static double gWinHostWaitStart = 0;
+static double gWinLastTake = -1e9;
 
-+ (void)winTap {
-    if (gWinTimer) { [self cancelWin:@"⚡ WIN 취소"]; return; }
-    ensureHooksMainThread();
-    // Take master if needed
-    if (rkPhotonFlag("get_IsMasterClient") != 1) {
-        int r = rkTakeMaster();
-        if (r != 1) [self toast:@"⚡ 호스트 탈취 시도 중…"];
++ (void)giveUpOrStopWin:(NSString *)msg {
+    if (gWinMode) {
+        [self stopWinMode:msg];
+    } else {
+        rkTurnGiveUp(&gTurn);
+        if (msg) [self toast:msg];
     }
-    [self styleWin:YES];
-    // Try immediately; if not my turn, poll until it is.
-    if ([self winExecute]) return;
-    [self toast:@"⚡ 내 차례를 기다리는 중…"];
-    gWinTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
-        // Retry master takeover while waiting
-        if (rkPhotonFlag("get_IsMasterClient") != 1) rkTakeMaster();
-        if ([RKOverlay winExecute]) return;
-        // Timeout after 120s
-        if (CFAbsoluteTimeGetCurrent() - gTurnStartedAt > 120.0)
-            [RKOverlay cancelWin:@"⚡ WIN 시간 초과"];
-    }];
-    gTurnStartedAt = CFAbsoluteTimeGetCurrent();
 }
 
-// Execute the win sequence. Returns YES if it fired (or failed conclusively).
++ (void)winTap {
+    if (gWinTimer || gWinMode) { [self stopWinMode:@"⚡ WIN 취소"]; return; }
+    ensureHooksMainThread();
+    // Stop pure AUTO cleanly if it was running.
+    if (gTurnMode) [self stopTurnMode:nil];
+
+    double now = CFAbsoluteTimeGetCurrent();
+    gWinStartedAt = now;
+    gWinHostWaitStart = 0;
+    void *mgd = NULL;
+    if (!rkIsHost(&mgd)) {
+        rkTakeMaster();
+        gWinLastTake = now;
+    }
+    [self styleWin:YES];
+    if ([self winExecute]) return;
+    gWinTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        if ([RKOverlay winExecute]) return;
+        if (CFAbsoluteTimeGetCurrent() - gWinStartedAt > 120.0)
+            [RKOverlay stopWinMode:@"⚡ WIN 시간 초과"];
+    }];
+}
+
+// Execute the win sequence. Returns YES if it started placement or failed conclusively;
+// NO to keep polling (waiting for my turn or waiting for SetMasterClient to propagate).
 + (BOOL)winExecute {
-    // rkMyTurn needs gMyID and gView — gather tiles first.
-    CGFloat H = gWin.bounds.size.height;
-    CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
-    rkGatherTiles(H, scale);
+    rkGatherTilesEx(0, 1, NO);
     int mine = rkMyTurn();
-    if (mine != 1) return NO;
-    // 1. Rig the deck
+    if (mine != 1) {
+        [self toast:@"⚡ 내 차례를 기다리는 중…"];
+        return NO;
+    }
+    double now = CFAbsoluteTimeGetCurrent();
+    void *mgd = NULL;
+    if (!rkIsHost(&mgd)) {
+        if (gWinHostWaitStart == 0) gWinHostWaitStart = now;
+        if (now - gWinLastTake >= 2.0 && rkPhotonFlag("get_IsMasterClient") != 1) {
+            gWinLastTake = now;
+            rkTakeMaster();
+        }
+        if (now - gWinHostWaitStart < 8.0) {
+            [self toast:@"⚡ 호스트 전환 대기 중…"];
+            return NO;
+        }
+        [self stopWinMode:@"⚡ 호스트 전환 실패"];
+        return YES;
+    }
+    // 1. Rig the deck once on the authoritative master copy (+ mirror to view).
     gRigDeck = YES;
     gRigApplied = NO;
     gRigTurnDone = NO;
     int r = rkRigMaster();
     if (r < 0) {
-        [self cancelWin:[NSString stringWithFormat:@"⚡ 덱 조작 실패: %@", gRigNote ?: @"?"]];
+        [self stopWinMode:[NSString stringWithFormat:@"⚡ 덱 조작 실패: %@", gRigNote ?: @"?"]];
         return YES;
     }
+    gRigTurnDone = YES;
     if (r > 0) {
         gRigApplied = YES;
         [self toast:@"⚡ 덱 조작 완료 — 배치 중…"];
     } else {
         [self toast:@"⚡ 이미 전부 낼 수 있음 — 배치 중…"];
     }
-    // 2. Start AUTO to place all tiles (one-shot: will stop after this turn)
+    // 2. Run one-shot placement + confirm, then auto-stop regardless of outcome.
+    [gWinTimer invalidate]; gWinTimer = nil;
     gWinMode = YES;
     gTurnMode = YES;
-    gTurnStartedAt = CFAbsoluteTimeGetCurrent();
+    gTurnStartedAt = now;
     memset(&gTurn, 0, sizeof(gTurn));
-    gTurnLastMine = -2;
-    [self styleAuto:YES];
-    [gWinTimer invalidate]; gWinTimer = nil;
+    gTurn.seen = RK_TURN_SETTLE - 1;       // already confirmed my turn; decide right away
+    gTurnLastMine = 1;
     [gTurnTimer invalidate];
     gTurnTimer = [NSTimer scheduledTimerWithTimeInterval:kTurnPoll repeats:YES block:^(NSTimer *t) {
         [RKOverlay turnTick];
@@ -4246,18 +4665,14 @@ static NSTimer *gWinTimer = nil;
     return YES;
 }
 
-+ (void)cancelWin:(NSString *)why {
-    [gWinTimer invalidate]; gWinTimer = nil;
-    gRigDeck = NO;
-    gWinMode = NO;
-    [self styleWin:NO];
-    if (why) [self toast:why];
-}
-
 + (void)stopWinMode:(NSString *)why {
+    [gWinTimer invalidate]; gWinTimer = nil;
     gWinMode = NO;
     gRigDeck = NO;
-    [gWinTimer invalidate]; gWinTimer = nil;
+    gRigApplied = NO;
+    gRigTurnDone = NO;
+    gRigNIDs = 0;
+    gWinHostWaitStart = 0;
     [self stopTurnMode:why];
     [self styleWin:NO];
 }
@@ -4268,13 +4683,13 @@ static NSTimer *gWinTimer = nil;
     [gWinBtn setTitle:on ? @"⏹ WIN" : @"⚡ WIN" forState:UIControlStateNormal];
 }
 
-/* Hold AUTO for its settings: speed per tile, robot mode, hand view, block + shed. */
+/* Hold AUTO for its settings: speed per tile, hand view, block + shed. */
 + (void)holdAuto:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
     if (gSpeedPanel) { [self hideSpeedPanel]; return; }
 
     UIView *root = gWin.rootViewController.view;
-    CGFloat w = 248, h = 210;
+    CGFloat w = 248, h = 178;
     CGRect b = root.bounds;
     CGFloat x = MIN(MAX(12, gAutoBtn.center.x - w / 2), b.size.width - w - 12);
     CGFloat y = MIN(gAutoBtn.frame.origin.y + gAutoBtn.frame.size.height + 8,
@@ -4298,20 +4713,8 @@ static NSTimer *gWinTimer = nil;
         forControlEvents:UIControlEventValueChanged];
     [p addSubview:s];
 
-    gRobotBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gRobotBtn.frame = CGRectMake(12, 62, w - 24, 26);
-    gRobotBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    gRobotBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
-    gRobotBtn.layer.cornerRadius = 6;
-    gRobotBtn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
-    gRobotBtn.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 0);
-    [gRobotBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [gRobotBtn addTarget:self action:@selector(toggleRobot)
-        forControlEvents:UIControlEventTouchUpInside];
-    [p addSubview:gRobotBtn];
-
     gShowHandBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gShowHandBtn.frame = CGRectMake(12, 94, w - 24, 26);
+    gShowHandBtn.frame = CGRectMake(12, 62, w - 24, 26);
     gShowHandBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     gShowHandBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
     gShowHandBtn.layer.cornerRadius = 6;
@@ -4323,7 +4726,7 @@ static NSTimer *gWinTimer = nil;
     [p addSubview:gShowHandBtn];
 
     gDefendBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    gDefendBtn.frame = CGRectMake(12, 126, w - 24, 26);
+    gDefendBtn.frame = CGRectMake(12, 94, w - 24, 26);
     gDefendBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     gDefendBtn.backgroundColor = [[UIColor whiteColor] colorWithAlphaComponent:0.18];
     gDefendBtn.layer.cornerRadius = 6;
@@ -4334,7 +4737,7 @@ static NSTimer *gWinTimer = nil;
         forControlEvents:UIControlEventTouchUpInside];
     [p addSubview:gDefendBtn];
 
-    gDefendNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 154, w - 32, 22)];
+    gDefendNoteLabel = [[UILabel alloc] initWithFrame:CGRectMake(20, 122, w - 32, 22)];
     gDefendNoteLabel.font = [UIFont systemFontOfSize:11];
     gDefendNoteLabel.numberOfLines = 2;
     gDefendNoteLabel.adjustsFontSizeToFitWidth = YES;
@@ -4368,16 +4771,8 @@ static NSTimer *gWinTimer = nil;
     [self syncSpeedLabel];
 }
 
-+ (void)toggleRobot {
-    gRobotMode = !gRobotMode;
-    [[NSUserDefaults standardUserDefaults] setBool:gRobotMode forKey:kRobotKey];
-    [self syncSpeedLabel];
-}
-
 + (void)syncSpeedLabel {
     gSpeedLabel.text = [NSString stringWithFormat:@"타일당 %.2f초", gAutoTick];
-    [gRobotBtn setTitle:gRobotMode ? @"☑ 로봇 (세트 통째로)" : @"☐ 로봇 (세트 통째로)"
-               forState:UIControlStateNormal];
     [self syncShowHandBtn];
     [self syncDefendLine];
 }
@@ -4410,35 +4805,15 @@ static NSTimer *gWinTimer = nil;
     [self toast:gDefend ? @"막기+털기 켬 — 호스트에서 첫 등록 뒤 적용" : @"막기+털기 끔"];
 }
 
-+ (void)syncRigLine {
-}
-
 + (void)hideSpeedPanel {
     [gPanelTimer invalidate];
     gPanelTimer = nil;
     [gSpeedPanel removeFromSuperview];
     gSpeedPanel = nil;
     gSpeedLabel = nil;
-    gRobotBtn = nil;
     gShowHandBtn = nil;
     gDefendBtn = nil;
     gDefendNoteLabel = nil;
-}
-
-+ (void)toggleDraw {
-    gDrawRig = !gDrawRig;
-    gDrawWatchID = nil;
-    [[NSUserDefaults standardUserDefaults] setBool:gDrawRig forKey:kDrawKey];
-    [self syncRigLine];
-    [self toast:gDrawRig ? @"AI 드로우 조작 켬 — 호스트에서 AI 차례마다 적용" : @"AI 드로우 조작 끔"];
-}
-
-+ (void)toggleRig {
-    gRigDeck = !gRigDeck;
-    gRigApplied = NO;
-    [[NSUserDefaults standardUserDefaults] setBool:gRigDeck forKey:kRigKey];
-    [self syncRigLine];
-    [self toast:gRigDeck ? @"덱조작 켬 — 호스트에서 내 차례마다 AUTO가 확인" : @"덱조작 끔"];
 }
 
 + (void)styleAuto:(BOOL)on {
@@ -4483,8 +4858,13 @@ static int rkMyRackCount(NSArray *tiles) {
 // is drawn. Nothing
 // happens on other players' turns, or when whose turn it is cannot be read.
 + (void)autoTap {
-    if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
+    if (gWinMode || gWinTimer) [self stopWinMode:nil];
+    else if (gTurnMode) { [self stopTurnMode:@"AUTO 끔"]; return; }
     ensureHooksMainThread();
+    gWinMode = NO;
+    gRigDeck = NO;
+    gRigApplied = NO;
+    gRigNIDs = 0;
     gTurnMode = YES;
     gTurnStartedAt = CFAbsoluteTimeGetCurrent();
     memset(&gTurn, 0, sizeof(gTurn));
@@ -4502,7 +4882,10 @@ static int rkMyRackCount(NSArray *tiles) {
     [gTurnTimer invalidate]; gTurnTimer = nil;
     [gAutoTimer invalidate]; gAutoTimer = nil;
     gTurnMode = NO;
-    if (gWinMode) { gWinMode = NO; gRigDeck = NO; [self styleWin:NO]; }
+    if (gWinMode) {
+        gWinMode = NO; gRigDeck = NO; gRigApplied = NO; gRigTurnDone = NO; gRigNIDs = 0;
+        [self styleWin:NO];
+    }
     memset(&gTurn, 0, sizeof(gTurn));
     [self styleAuto:NO];
     if (why) [self toast:why];
@@ -4514,43 +4897,24 @@ static int rkMyRackCount(NSArray *tiles) {
     if (!gTurnMode) return;
     NSArray *tiles = nil;
     if (!gAutoTimer) {                       // a running placement reads the board itself
-        CGFloat H = gWin.bounds.size.height;
-        CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
-        tiles = rkGatherTiles(H, scale);     // also refreshes gMyID and gView
+        tiles = rkGatherTilesEx(0, 1, NO);   // lean read: no WorldToScreenPoint needed
     }
-    // Host only: anything else (not the host, unreadable game data) stops AUTO.
-    // WIN mode: if not host, try to take master before giving up.
     int gate = rkHostGate(NO);
     if (gate != RK_GATE_OK) {
-        if (gWinMode && gate != RK_GATE_NODATA && rkPhotonFlag("get_IsMasterClient") != 1) {
-            static double sLastTake = -1e9;
-            double now = CFAbsoluteTimeGetCurrent();
-            if (now - sLastTake > 3.0) {
-                sLastTake = now;
-                int r = rkTakeMaster();
-                if (r == 1) { [self toast:@"⚡ 호스트 탈취 성공"]; return; }
-            }
-            if (now - gTurnStartedAt < 10.0) return;
-        }
         if (gate != RK_GATE_NODATA || CFAbsoluteTimeGetCurrent() - gTurnStartedAt > 5.0)
             [self stopTurnMode:rkGateMsg(gate)];
         return;
     }
     int mine = rkMyTurn();
-    // Deck rig: WIN mode only. AUTO never rigs.
-    if (mine != 1) gRigTurnDone = NO;
-    else if (gWinMode && gRigDeck && !gRigTurnDone && !gAutoTimer && gTurn.phase == RK_PH_IDLE) {
-        if (rkRigMaybe() > 0) [self toast:gRigNote ?: @"🃏 덱 조작 완료"];
-    }
-    // AI draw rig: always active when host (runs on other players' turns).
-    if (mine == 0 || gDrawWatchID) rkDrawRigTick();
     if (mine != gTurnLastMine) {
         if (mine < 0 || gTurnLastMine == -1)
             RKLOG(@"[turn] my turn: %d -> %d (phase %d)", gTurnLastMine, mine, gTurn.phase);
-        if (mine < 0 && gTurn.phase == RK_PH_IDLE)
-            [self toast:@"AUTO: 누구 차례인지 읽지 못함 — 아무것도 안 함"];
-        else if (mine == 0 && gTurn.phase == RK_PH_IDLE)
-            [self toast:@"AUTO: 상대 차례 — 대기 중"];
+        if (!gWinMode) {
+            if (mine < 0 && gTurn.phase == RK_PH_IDLE)
+                [self toast:@"AUTO: 누구 차례인지 읽지 못함 — 아무것도 안 함"];
+            else if (mine == 0 && gTurn.phase == RK_PH_IDLE)
+                [self toast:@"AUTO: 상대 차례 — 대기 중"];
+        }
         gTurnLastMine = mine;
     }
     switch (rkTurnPoll(&gTurn, mine, gAutoTimer != nil, CFAbsoluteTimeGetCurrent())) {
@@ -4560,7 +4924,8 @@ static int rkMyRackCount(NSArray *tiles) {
     case RK_TA_STOPRUN:
         [gAutoTimer invalidate]; gAutoTimer = nil;
         rkSyncVisuals();
-        [self toast:@"AUTO: 차례가 끝나 배치를 멈춤"];
+        if (gWinMode) [self stopWinMode:@"⚡ WIN: 차례가 끝나 배치를 멈춤"];
+        else [self toast:@"AUTO: 차례가 끝나 배치를 멈춤"];
         break;
     case RK_TA_END_OK:
         if (gWinMode) {
@@ -4582,14 +4947,15 @@ static int rkMyRackCount(NSArray *tiles) {
         } else {
             // Never re-send a confirm: if the first one did land and the turn is
             // just slow to pass, a second could be taken as a draw.
-            rkTurnGiveUp(&gTurn);
-            [self toast:@"AUTO: 확정했는데 차례가 안 넘어감 — 직접 확인해 주세요"];
+            [self giveUpOrStopWin:gWinMode ? @"⚡ WIN: 확정했는데 차례가 안 넘어감 — 직접 확인"
+                                           : @"AUTO: 확정했는데 차례가 안 넘어감 — 직접 확인해 주세요"];
         }
         break;
     }
     case RK_TA_END_FAIL:
-        [self toast:gTurnEndKind == 2 ? @"AUTO: 드로우가 안 됨 — 직접 뽑아 주세요"
-                                      : @"AUTO: 확정이 안 됨 — 보드를 확인해 주세요"];
+        [self giveUpOrStopWin:gTurnEndKind == 2
+            ? (gWinMode ? @"⚡ WIN: 드로우가 안 됨 — 직접 확인" : @"AUTO: 드로우가 안 됨 — 직접 뽑아 주세요")
+            : (gWinMode ? @"⚡ WIN: 확정이 안 됨 — 보드를 확인해 주세요" : @"AUTO: 확정이 안 됨 — 보드를 확인해 주세요")];
         break;
     default:
         break;
@@ -4646,18 +5012,20 @@ static int rkMyRackCount(NSArray *tiles) {
 // My turn has settled: solve, then place or draw.
 + (void)playOrDraw:(NSArray *)tiles {
     if (!tiles.count) {
-        [self toast:@"AUTO: 타일을 못 읽음 — 이번 차례는 건너뜀"];
-        rkTurnGiveUp(&gTurn);
+        [self giveUpOrStopWin:@"AUTO: 타일을 못 읽음 — 이번 차례는 건너뜀"];
         return;
     }
-    // Deck rig: wait (this decision is retried every second) until the view shows
+    // Deck rig: wait (this decision is retried every poll) until the view shows
     // the rigged rack, so no move is planned on cards the master no longer has.
     int synced = rkRigViewSynced(tiles);
     if (synced == 0) {
-        if (CFAbsoluteTimeGetCurrent() < gRigSyncUntil) { [self toast:@"🃏 덱 조작 반영 대기 중"]; return; }
+        if (CFAbsoluteTimeGetCurrent() < gRigSyncUntil) {
+            [self toast:@"🃏 덱 조작 반영 대기 중"];
+            gTurn.seen = RK_TURN_SETTLE - 1;        // retry on the very next poll (0.5s)
+            return;
+        }
         gRigNIDs = 0;
-        [self toast:@"🃏 화면이 갱신되지 않음 — 이번 차례는 직접 확인해 주세요"];
-        rkTurnGiveUp(&gTurn);
+        [self giveUpOrStopWin:@"🃏 화면이 갱신되지 않음 — 이번 차례는 직접 확인해 주세요"];
         return;
     }
     // Before my first meld only my own tiles may form sets (no board access), so
@@ -4674,12 +5042,11 @@ static int rkMyRackCount(NSArray *tiles) {
     RKResult *res = &gBridgeRes;
     RKPickTile *rec = NULL; int nRec = 0;
     RKSolveStatus st = rkSolveGathered(solveTiles, YES, res, &rec, &nRec);
-    if (st == RK_SOLVE_BADREAD) { [self toast:kRKBadReadMsg]; rkTurnGiveUp(&gTurn); return; }
+    if (st == RK_SOLVE_BADREAD) { [self giveUpOrStopWin:kRKBadReadMsg]; return; }
     if (st == RK_SOLVE_INFEASIBLE && !pending) {
         // Only possible with board tiles in the solve: the board itself does not
         // parse as valid sets (tiles left half-placed). Don't touch it.
-        [self toast:@"AUTO: 보드를 유효한 세트로 해석 못함 — 이번 차례는 직접"];
-        rkTurnGiveUp(&gTurn);
+        [self giveUpOrStopWin:@"AUTO: 보드를 유효한 세트로 해석 못함 — 이번 차례는 직접"];
         return;
     }
     // Before the first meld: the fewest rack tiles that reach 30 points
@@ -4783,7 +5150,7 @@ static int rkMyRackCount(NSArray *tiles) {
     } else {
         // The solver found a play but there was nothing to move (or no board
         // rectangle): leave the turn to the player rather than guess.
-        rkTurnGiveUp(&gTurn);
+        [self giveUpOrStopWin:nil];
     }
 }
 
@@ -4796,21 +5163,21 @@ static int rkMyRackCount(NSArray *tiles) {
     BOOL draw = kind == 2 && !alternate;
     BOOL fired = draw ? rkFireTurnMove("PassMove", 3) : rkFireTurnMove("ConfirmMove", 1);
     if (!fired) {
-        [self toast:@"AUTO: 차례 끝내기 실패 (move 생성/호출 실패)"];
-        rkTurnGiveUp(&gTurn);
+        [self giveUpOrStopWin:gWinMode ? @"⚡ WIN: 차례 끝내기 실패" : @"AUTO: 차례 끝내기 실패 (move 생성/호출 실패)"];
         return;
     }
     rkSyncVisuals();
     rkTurnEndSent(&gTurn, CFAbsoluteTimeGetCurrent(), kTurnEndTimeout);
-    [self toast:kind == 2 ? @"AUTO: 한 번에 다 낼 수 없음 — 한 장 뽑는 중" : @"AUTO: 배치 끝 — 확정 중"];
+    [self toast:kind == 2 ? @"AUTO: 한 번에 다 낼 수 없음 — 한 장 뽑는 중"
+                          : (gWinMode ? @"⚡ WIN: 배치 끝 — 확정 중" : @"AUTO: 배치 끝 — 확정 중")];
 }
 
 // A placement run ended. clean: every set was completed and none abandoned.
 + (void)runFinished:(BOOL)clean {
     if (!gTurnMode || gTurn.phase != RK_PH_BUSY) return;
     if (!clean) {
-        [self toast:@"AUTO: 못 놓은 세트가 있어 확정 안 함 — 직접 확인해 주세요"];
-        rkTurnGiveUp(&gTurn);
+        [self giveUpOrStopWin:gWinMode ? @"⚡ WIN: 못 놓은 세트가 있어 확정 안 함"
+                                       : @"AUTO: 못 놓은 세트가 있어 확정 안 함 — 직접 확인해 주세요"];
         return;
     }
     // Give the last move a moment to land before confirming, and confirm only if
@@ -4879,7 +5246,7 @@ static int rkMyRackCount(NSArray *tiles) {
 
     // A set is already done when its tiles are all on the board, in one row, in
     // consecutive cells, with a blank or the board edge at each end. Leave those
-    // untouched and keep their cells reserved.
+    // untouched.
     NSMutableArray *todo = [NSMutableArray array];
     for (NSArray *set in sets) {
         BOOL allBoard = YES; int row = INT_MIN, lo = INT_MAX, hi = INT_MIN;
@@ -4892,102 +5259,82 @@ static int rkMyRackCount(NSArray *tiles) {
         BOOL done = allBoard && (hi - lo + 1) == (int)set.count;
         if (done) {
             int r = row - by, l = lo - bx - 1, rr = hi - bx + 1;
-            if (l >= 0 && occ[r][l]) done = NO;
-            if (rr < bw && occ[r][rr]) done = NO;
+            if (r >= 0 && r < 64) {
+                if (l >= 0 && l < 64 && occ[r][l]) done = NO;
+                if (rr >= 0 && rr < bw && rr < 64 && occ[r][rr]) done = NO;
+            }
         }
         if (!done) [todo addObject:set];
     }
-    // Every tile of a set we are rebuilding vacates its cell, so that space is
-    // available to the layout below.
-    for (NSArray *set in todo)
-        for (NSDictionary *t in set) {
-            if ([t[@"loc"] intValue] != 2) continue;
-            int cx = [t[@"gx"] intValue] - bx, cy = [t[@"gy"] intValue] - by;
-            if (cx >= 0 && cx < 64 && cy >= 0 && cy < 64) occ[cy][cx] = 0;
-        }
-    // Finish the sets that already have tiles on the board FIRST — most-placed
-    // first — and leave the sets that live entirely in the rack for last.
-    //
-    // The previous order was the reverse (rack-heavy sets first) and that is what
-    // made the run look frantic: seeding a rack set meant pulling a board tile out
-    // of a row that another, half-built set was sitting in, which compacted the
-    // row and slid that set's anchor away. Doing the board-resident sets first
-    // means by the time a tile is pulled for seeding, the set that shared its row
-    // is already complete and no longer cares.
-    todo = [[todo sortedArrayUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
-        int ba = 0, bb = 0;
-        for (NSDictionary *t in a) if ([t[@"loc"] intValue] == 2) ba++;
-        for (NSDictionary *t in b) if ([t[@"loc"] intValue] == 2) bb++;
-        if (ba != bb) return ba > bb ? NSOrderedAscending : NSOrderedDescending;
-        if (a.count != b.count) return a.count < b.count ? NSOrderedAscending : NSOrderedDescending;
-        return NSOrderedSame;
-    }] mutableCopy];
+    if (!todo.count) { [self toast:@"배치할 세트 없음"]; return NO; }
 
-    NSMutableArray *targets = [NSMutableArray array];
-    NSMutableArray *plans = [NSMutableArray array];   // ordered sets for the executor
-    int noAnchor = 0, noSlot = 0;
-    for (NSArray *set in todo) {
-        [plans addObject:[@{ @"tiles": set, @"defer": @0 } mutableCopy]];
-        // The game makes room by itself: dropping a tile onto a row shoves the
-        // tiles to its right along (ClearSpaceForTilesOnRow) and grows the board
-        // when it has to (EnlargeBoardByOneRow). So a set does not need a
-        // pre-cleared strip — it needs one free cell to start on, whose LEFT
-        // neighbour is blank. Requiring n free cells with blanks on both sides is
-        // what produced "noSlot" and the "no free cell to evict into" dead end on
-        // a board that in fact had room.
-        //
-        // The left side is the part that matters: a tile dropped immediately right
-        // of a foreign block joins it, and the merged block is not a valid set, so
-        // the game refuses the move (observed: Blue 11 next to another Blue 11,
-        // refused a dozen times). Growing rightwards is safe because whatever sits
-        // there gets pushed.
-        int n = (int)set.count, sx = -1, sy = -1;
-        for (int r = 0; r < bh + 8 && sx < 0; r++)
-            for (int c = 0; c < bw; c++) {
-                if (occ[r][c]) continue;                       // start on a blank
-                if (c - 1 >= 0 && occ[r][c - 1]) continue;     // nothing joined on the left
-                sx = c; sy = r; break;
+    // Vacate-first ordering: board-resident sets go before pure-rack sets (so whole-set
+    // drops do not eat free strips needed by board rearrangements), and among board-resident
+    // sets, any set that currently occupies a cell directly adjacent to another set's core
+    // moves first to unblock it. Pure-rack sets pack longest first.
+    NSUInteger nTodo = todo.count;
+    int boardCnt[RK_MAX_SETS] = {0}, coreRowA[RK_MAX_SETS] = {0}, coreLA[RK_MAX_SETS] = {0},
+        coreRA[RK_MAX_SETS] = {0}, coreLenA[RK_MAX_SETS] = {0}, unblocks[RK_MAX_SETS] = {0};
+    for (NSUInteger i = 0; i < nTodo && i < RK_MAX_SETS; i++) {
+        NSArray *set = todo[i];
+        int sn = (int)set.count;
+        for (int a = 0; a < sn; a++) {
+            NSDictionary *ta = set[a];
+            if ([ta[@"loc"] intValue] != 2) continue;
+            boardCnt[i]++;
+            int row = [ta[@"gy"] intValue], x0 = [ta[@"gx"] intValue], len = 1, prev = x0;
+            for (int b = a + 1; b < sn; b++) {
+                NSDictionary *tb = set[b];
+                if ([tb[@"loc"] intValue] != 2 || [tb[@"gy"] intValue] != row || [tb[@"gx"] intValue] != prev + 1) break;
+                prev = [tb[@"gx"] intValue]; len++;
             }
-        if (sx < 0) { noSlot++; continue; }
-        // Reserve the cells the set will end up in, so later sets pick a different
-        // start; the tiles in between are the game's problem, not ours.
-        for (int k = 0; k < n && sx + k < 64; k++) occ[sy][sx + k] = 1;
-        NSMutableArray *ids = [NSMutableArray array];
-        for (NSDictionary *t in set) [ids addObject:t[@"id"]];
-        for (int i = 0; i < n; i++) {
-            NSDictionary *t = set[i];
-            int tx = bx + sx + i, ty = by + sy;
-            if ([t[@"loc"] intValue] == 2 &&
-                [t[@"gx"] intValue] == tx && [t[@"gy"] intValue] == ty) continue;
-            // idx says where this tile sits in its set: index 0 needs a clean start
-            // cell, the rest simply follow the tile before them.
-            [targets addObject:@{ @"tiles": @[ t ], @"x": @(tx), @"y": @(ty), @"attach": @(-1),
-                                  @"sx": @(bx + sx), @"ex": @(bx + sx + n - 1),
-                                  @"idx": @(i), @"ids": ids }];
+            if (len > coreLenA[i]) { coreLenA[i] = len; coreRowA[i] = row; coreLA[i] = x0; coreRA[i] = x0 + len - 1; }
         }
     }
+    for (NSUInteger i = 0; i < nTodo && i < RK_MAX_SETS; i++) {
+        if (!boardCnt[i]) continue;
+        for (NSDictionary *t in todo[i]) {
+            if ([t[@"loc"] intValue] != 2) continue;
+            int gx = [t[@"gx"] intValue], gy = [t[@"gy"] intValue];
+            for (NSUInteger j = 0; j < nTodo && j < RK_MAX_SETS; j++) {
+                if (i == j || !coreLenA[j] || gy != coreRowA[j]) continue;
+                if (gx == coreLA[j] - 1 || gx == coreRA[j] + 1) unblocks[i]++;
+            }
+        }
+    }
+    const int *bcPtr = boardCnt, *ubPtr = unblocks;
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:nTodo];
+    for (NSUInteger i = 0; i < nTodo; i++) [order addObject:@(i)];
+    [order sortUsingComparator:^NSComparisonResult(NSNumber *na, NSNumber *nb) {
+        NSUInteger ia = na.unsignedIntegerValue, ib = nb.unsignedIntegerValue;
+        int ba = ia < RK_MAX_SETS ? bcPtr[ia] : 0, bb = ib < RK_MAX_SETS ? bcPtr[ib] : 0;
+        if ((ba > 0) != (bb > 0)) return ba > 0 ? NSOrderedAscending : NSOrderedDescending;
+        if (ba > 0) {
+            int ua = ia < RK_MAX_SETS ? ubPtr[ia] : 0, ub = ib < RK_MAX_SETS ? ubPtr[ib] : 0;
+            if (ua != ub) return ua > ub ? NSOrderedAscending : NSOrderedDescending;
+            if (ba != bb) return ba > bb ? NSOrderedAscending : NSOrderedDescending;
+            NSUInteger ca = [todo[ia] count], cb = [todo[ib] count];
+            if (ca != cb) return ca < cb ? NSOrderedAscending : NSOrderedDescending;
+        } else {
+            NSUInteger ca = [todo[ia] count], cb = [todo[ib] count];
+            if (ca != cb) return ca > cb ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return NSOrderedSame;
+    }];
 
-    if (!targets.count) { [self toast:@"배치할 세트 없음"]; return NO; }
+    NSMutableArray *plans = [NSMutableArray arrayWithCapacity:nTodo];
+    for (NSNumber *ni in order) [plans addObject:todo[ni.unsignedIntegerValue]];
 
-    // Assemble set by set, tile by tile, always reading where tiles ACTUALLY are.
-    // The game compacts a row as it applies a move, so a tile can land a column
-    // away from the cell we named; a plan pinned to precomputed cells then thinks
-    // nothing happened and re-fires the same move forever. Re-deriving the chain
-    // from the live board each tick removes the whole idea of a move "failing":
-    // whatever the game did, the next tile simply goes after the last one that
-    // landed.
+    // Assemble set by set, always reading where tiles ACTUALLY are.
     [gAutoTimer invalidate];
-    [self styleAuto:YES];
+    if (!gWinMode) [self styleAuto:YES];
 
     // The plan's tile lists are fixed for the run, so pull out once, as C arrays,
     // what the tick needs from them: each set's card ids (the decision), the Card*
     // captured with them (rkBuildMove writes MoveType through it), and colour and
-    // number (log lines only). Per-set state that used to live in the plan dicts
-    // ("defer", "reseeded", "anchorId"/"anchorX", "sig"/"sigN") moves to
-    // RKSetState. The NSMutableData blocks are owned by the timer block and go
-    // away with it.
+    // number (log lines only).
     NSUInteger nSets = plans.count, nTiles = 0;
-    for (NSDictionary *p in plans) nTiles += [p[@"tiles"] count];
+    for (NSArray *ts in plans) nTiles += ts.count;
     NSMutableData *planMem  = [NSMutableData dataWithLength:sizeof(RKPlan)];
     NSMutableData *setMem   = [NSMutableData dataWithLength:MAX(nSets, (NSUInteger)1) * sizeof(RKPlanSet)];
     NSMutableData *queueMem = [NSMutableData dataWithLength:MAX(nSets, (NSUInteger)1) * sizeof(int)];
@@ -5006,11 +5353,9 @@ static int rkMyRackCount(NSArray *tiles) {
     {
         int off = 0;
         for (NSUInteger s = 0; s < nSets; s++) {
-            NSDictionary *p = plans[s];
-            NSArray *ts = p[@"tiles"];
+            NSArray *ts = plans[s];
             planSets[s].off = off;
             planSets[s].n = (int)ts.count;
-            planSets[s].st.defer = [p[@"defer"] intValue];
             planQueue[s] = (int)s;
             for (NSDictionary *t in ts) {
                 planIds[off] = [t[@"id"] intValue];
@@ -5084,8 +5429,7 @@ static int rkMyRackCount(NSArray *tiles) {
         RKMove mv;
         int stepped = 0;
         if (!over && plan->qcount) {
-            int robot = gRigApplied ? 1 : (gRobotMode ? 1 : 0);
-            stepped = rkAutoStep(L, plan, robot, &idle, &mv);
+            stepped = rkAutoStep(L, plan, &idle, &mv);
             if (rkLogOn()) {
                 int ne = MIN(plan->evN, (int)RK_EV_CAP);
                 for (int e = 0; e < ne; e++) {
@@ -5275,12 +5619,15 @@ static int rkMyRackCount(NSArray *tiles) {
 
     if (gShowHand) [self syncHandState];
     rkBoot("overlay-built");
-    // keep the buttons on top even if the game adds views later
-    [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm){
+    // Keep the buttons on top and run opponent draw rig whenever this device is host
+    // (independent of AUTO / WIN).
+    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *tm){
         if (wb.superview) [wb.superview bringSubviewToFront:wb];
+        if (ab.superview) [ab.superview bringSubviewToFront:ab];
         // Arm the capture/observation hooks here rather than from the AUTO button,
         // so they are in place for moves the player makes by hand too.
         ensureHooksMainThread();
+        rkDrawRigTick();
     }];
 
 }

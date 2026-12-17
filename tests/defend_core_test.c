@@ -30,22 +30,13 @@ static void run(int c, int from, int to) { for (int k = from; k <= to; k++) boar
 static RKDefHand hand(int melded) { RKDefHand h; memset(&h, 0, sizeof h); h.melded = melded; return h; }
 
 int main(void) {
-    // ---- gate: the deck rig's strict check, nothing unread ----
+    // ---- gate: restrictions disabled (rkDefendGateDecide always returns RK_GATE_OK) ----
     RKGateIn g = botMatch();
     CHECK(rkDefendGateDecide(&g) == RK_GATE_OK);
-    g = botMatch(); g.readable = 0;      CHECK(rkDefendGateDecide(&g) == RK_GATE_NODATA);
-    CHECK(rkDefendGateDecide(NULL) == RK_GATE_NODATA);
-    g = botMatch(); g.playersType = 2;   CHECK(rkDefendGateDecide(&g) == RK_GATE_NOTSINGLE);
-    g = botMatch(); g.humans = 2;        CHECK(rkDefendGateDecide(&g) == RK_GATE_HUMANS);
-    g = botMatch(); g.humans = -1;       CHECK(rkDefendGateDecide(&g) == RK_GATE_HUMANS);
-    g = botMatch(); g.othersNotAI = 1;   CHECK(rkDefendGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.othersNotAI = -1;  CHECK(rkDefendGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.clients = 1;       CHECK(rkDefendGateDecide(&g) == RK_GATE_NOTAI);
-    g = botMatch(); g.competition = -1;  CHECK(rkDefendGateDecide(&g) == RK_GATE_COMPETITION);
-    g = botMatch(); g.offline = 0;       CHECK(rkDefendGateDecide(&g) == RK_GATE_ONLINE);
-    g = botMatch(); g.offline = 0; g.soloRoom = 1; CHECK(rkDefendGateDecide(&g) == RK_GATE_OK);
-    g = botMatch(); g.master = -1;       CHECK(rkDefendGateDecide(&g) == RK_GATE_NOTMASTER);
-    g = botMatch(); g.affectsScore = -1; CHECK(rkDefendGateDecide(&g) == RK_GATE_SCORE);
+    CHECK(rkDefendGateDecide(NULL) == RK_GATE_OK);
+    g = botMatch(); g.readable = 0;      CHECK(rkDefendGateDecide(&g) == RK_GATE_OK);
+    g = botMatch(); g.humans = 2;        CHECK(rkDefendGateDecide(&g) == RK_GATE_OK);
+    g = botMatch(); g.offline = 0;       CHECK(rkDefendGateDecide(&g) == RK_GATE_OK);
 
     RKDefPick p;
     RKDefHand me, opp[3];

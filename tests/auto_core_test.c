@@ -63,16 +63,71 @@ int main(void) {
         rack(10, 0); rack(11, 1); rack(12, 2);
         rkIndexLive(&L, T, nT, 97, 100, 21, 7);
         int idle = 0; RKMove mv;
-        CHECK(rkAutoStep(&L, &P, 0, &idle, &mv) == 1 && mv.ty == 107 && P.growTried);
+        CHECK(rkAutoStep(&L, &P, &idle, &mv) == 1 && mv.ty == 107 && mv.len == 3 && P.growTried);
         rkAutoFeedback(&P, 0, 1);                  // refused
         CHECK(P.noGrow && !P.growTried);
         idle = 0;
-        CHECK(rkAutoStep(&L, &P, 0, &idle, &mv) == 0 && P.abandoned == 1);   // nowhere left: give up
+        CHECK(rkAutoStep(&L, &P, &idle, &mv) == 0 && P.abandoned == 1);   // nowhere left: give up
 
         RKPlan Q; memset(&Q, 0, sizeof Q);
         Q.growTried = 0;
         rkAutoFeedback(&Q, -1, 1);                 // bad set index: ignored
         CHECK(!Q.noGrow);
+    }
+
+    // ---- OOB protection: core pinned at left edge (x=100) needing left-grow must NOT aim at x=99 ----
+    {
+        static RKPlanSet sets[1];
+        static int queue[1] = { 0 };
+        static int ids[4] = { 21, 75, 76, 24 };
+        RKPlan P; memset(&P, 0, sizeof P); memset(sets, 0, sizeof sets);
+        sets[0].off = 0; sets[0].n = 4;
+        P.ids = ids; P.sets = sets; P.queue = queue; P.qcount = 1; P.nsets = 1;
+
+        nT = 0;
+        rack(21, 5);
+        board(75, 100, 103); board(76, 101, 103); board(24, 102, 103);
+        rkIndexLive(&L, T, nT, 100, 100, 12, 4);
+        int idle = 0; RKMove mv;
+        CHECK(rkAutoStep(&L, &P, &idle, &mv) == 1);
+        CHECK(mv.tx >= L.bx && mv.tx + mv.len <= L.bx + L.bw);
+        CHECK(mv.ty != 103 || mv.tx != 99);        // relocated to a clean strip instead of x=99
+    }
+
+    // ---- OOB protection: core pinned at right edge (x=108..111 on 100..111) must NOT aim at x=112 ----
+    {
+        static RKPlanSet sets[1];
+        static int queue[1] = { 0 };
+        static int ids[5] = { 93, 41, 52, 96, 44 };
+        RKPlan P; memset(&P, 0, sizeof P); memset(sets, 0, sizeof sets);
+        sets[0].off = 0; sets[0].n = 5;
+        P.ids = ids; P.sets = sets; P.queue = queue; P.qcount = 1; P.nsets = 1;
+
+        nT = 0;
+        board(93, 108, 100); board(41, 109, 100); board(52, 110, 100); board(96, 111, 100);
+        rack(44, 4);
+        rkIndexLive(&L, T, nT, 100, 100, 12, 4);
+        int idle = 0; RKMove mv;
+        CHECK(rkAutoStep(&L, &P, &idle, &mv) == 1);
+        CHECK(mv.tx >= L.bx && mv.tx + mv.len <= L.bx + L.bw);
+    }
+
+    // ---- Collision avoidance: prefers unobstructed left-grow over occupied right-grow ----
+    {
+        static RKPlanSet sets[1];
+        static int queue[1] = { 0 };
+        static int ids[4] = { 1, 2, 3, 4 };
+        RKPlan P; memset(&P, 0, sizeof P); memset(sets, 0, sizeof sets);
+        sets[0].off = 0; sets[0].n = 4;
+        P.ids = ids; P.sets = sets; P.queue = queue; P.qcount = 1; P.nsets = 1;
+
+        nT = 0;
+        rack(1, 0); board(2, 103, 100); board(3, 104, 100); rack(4, 1);
+        board(99, 105, 100);                       // foreign tile blocking right-grow at 105
+        rkIndexLive(&L, T, nT, 100, 100, 12, 4);
+        int idle = 0; RKMove mv;
+        CHECK(rkAutoStep(&L, &P, &idle, &mv) == 1);
+        CHECK(mv.start == 0 && mv.len == 1 && mv.tx == 102 && mv.ty == 100);
     }
 
     printf(fails ? "%d check(s) failed\n" : "all auto-core checks passed\n", fails);

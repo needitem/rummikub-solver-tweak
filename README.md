@@ -38,7 +38,7 @@ rootless jailbroken iOS (ElleKit/Theos). For personal use on your own device.
   not empty; before your first meld the 30-point rule still applies. It does nothing on other players' turns, or while it cannot tell whose
   turn it is. If a set could not be finished it does not confirm — the turn is
   left to you. Tap again to switch it off. **Hold** AUTO for its settings: the
-  pace (0.1–1.0 s per tile, applies mid-run), robot mode, the deck rig, the AI
+  pace (0.1–1.0 s per tile, applies mid-run), the deck rig, the AI
   draw rig, and block + shed, all remembered.
 
 - **덱조작** (a checkbox in AUTO's settings; host only) — on each of your
