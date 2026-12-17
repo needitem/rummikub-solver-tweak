@@ -4209,6 +4209,10 @@ static NSTimer *gWinTimer = nil;
 
 // Execute the win sequence. Returns YES if it fired (or failed conclusively).
 + (BOOL)winExecute {
+    // rkMyTurn needs gMyID and gView — gather tiles first.
+    CGFloat H = gWin.bounds.size.height;
+    CGFloat scale = gWin.screen.scale ?: [UIScreen mainScreen].scale;
+    rkGatherTiles(H, scale);
     int mine = rkMyTurn();
     if (mine != 1) return NO;
     // 1. Rig the deck
